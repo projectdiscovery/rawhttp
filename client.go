@@ -192,9 +192,9 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 			loc = protocol + ":" + loc
 		case strings.HasPrefix(loc, "/"):
 			loc = fmt.Sprintf("%s://%s%s", protocol, host, loc)
-		case loc != "" && !strings.Contains(loc, "://"):
+		case loc != "":
 			// relative reference: resolve it against the request URL
-			if ref, err := nurl.Parse(loc); err == nil {
+			if ref, err := nurl.Parse(loc); err == nil && !ref.IsAbs() {
 				loc = u.ResolveReference(ref).String()
 			}
 		}

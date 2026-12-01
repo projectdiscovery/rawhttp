@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,6 +99,45 @@ func TestRelativeRedirectFollowed(t *testing.T) {
 		_ = r.Body.Close()
 		if r.StatusCode != 200 || string(body) != "landed:/other" {
 			t.Errorf("expected to land on /other, got status=%d body=%q (requests: %v)", r.StatusCode, body, *paths)
+		}
+	})
+	t.Run("relative path with url in query", func(t *testing.T) {
+		paths, url := redirectTestSrv(t, "next.html?u=http://x")
+		c, _ := cli(t)
+		r, err := c.DoRaw("GET", url+"/base/page", "", nil, nil)
+		if err != nil {
+			t.Fatalf("DoRaw: %v", err)
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if r.StatusCode != 200 || string(body) != "landed:/base/next.html?u=http://x" {
+			t.Errorf("expected to land on /base/next.html?u=http://x, got status=%d body=%q (requests: %v)", r.StatusCode, body, *paths)
+		}
+	})
+	t.Run("scheme relative keeps https", func(t *testing.T) {
+		var srv *httptest.Server
+		srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/base/page" {
+				w.Header().Set("Location", "//"+srv.Listener.Addr().String()+"/other")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			if r.TLS == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte("landed:" + r.URL.Path))
+		}))
+		defer srv.Close()
+		c, _ := cli(t)
+		r, err := c.DoRaw("GET", srv.URL+"/base/page", "", nil, nil)
+		if err != nil {
+			t.Fatalf("DoRaw: %v", err)
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if r.StatusCode != 200 || string(body) != "landed:/other" {
+			t.Errorf("expected to land on https /other, got status=%d body=%q", r.StatusCode, body)
 		}
 	})
 }
