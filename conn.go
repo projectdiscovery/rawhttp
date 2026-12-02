@@ -45,8 +45,9 @@ func (d *dialer) dialTimeout(protocol, addr string, timeout time.Duration, optio
 	}
 	if c, ok := d.conns[addr]; ok {
 		if len(c) > 0 {
-			conn := c[0]
-			c[0] = c[len(c)-1]
+			conn := c[len(c)-1]
+			c[len(c)-1] = nil
+			d.conns[addr] = c[:len(c)-1]
 			d.Unlock()
 			return conn, nil
 		}
