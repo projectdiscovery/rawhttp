@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httputil"
 	"strconv"
 	"strings"
@@ -66,29 +67,60 @@ type Status struct {
 }
 
 func (resp *Response) Read(r *bufio.Reader) error {
-	version, code, msg, err := resp.ReadStatusLine(r)
-	var headers []Header
-	if err != nil {
-		return fmt.Errorf("ReadStatusLine: %v", err)
-	}
+	return resp.ReadMethod(r, "")
+}
+
+// ReadMethod reads a response like Read, using the request method to tell
+// that a response carries no body. Responses to HEAD never do, and neither
+// do 1xx, 204 and 304 responses (RFC 9110 s6.3 and s6.4.1); their
+// Content-Length describes what a GET would have returned, so waiting for
+// those bytes would stall the connection and misalign every pipelined
+// response after it. Interim 1xx responses (except 101) are skipped.
+func (resp *Response) ReadMethod(r *bufio.Reader, method string) error {
+	var (
+		version Version
+		code    int
+		msg     string
+		headers []Header
+		err     error
+	)
 	for {
-		var key, value string
-		var done bool
-		key, value, done, err = resp.ReadHeader(r)
-		if err != nil || done {
+		version, code, msg, err = resp.ReadStatusLine(r)
+		if err != nil {
+			return fmt.Errorf("ReadStatusLine: %v", err)
+		}
+		headers = headers[:0]
+		for {
+			var key, value string
+			var done bool
+			key, value, done, err = resp.ReadHeader(r)
+			if err != nil || done {
+				break
+			}
+			if key == "" {
+				// empty header values are valid, rfc 2616 s4.2.
+				err = errors.New("invalid header") //nolint
+				break
+			}
+			headers = append(headers, Header{key, value})
+		}
+
+		// interim 1xx responses (except 101 Switching Protocols) precede
+		// the final response; skip them
+		if code < 100 || code >= 200 || code == 101 {
 			break
 		}
-		if key == "" {
-			// empty header values are valid, rfc 2616 s4.2.
-			err = errors.New("invalid header") //nolint
-			break
-		}
-		headers = append(headers, Header{key, value})
 	}
 
 	resp.Version = version
 	resp.Status = Status{Code: code, Reason: msg}
 	resp.Headers = headers
+
+	if !responseMustHaveBody(code, method) {
+		resp.Body = bytes.NewReader(nil)
+		return nil
+	}
+
 	resp.Body = resp.ReadBody(r)
 
 	if l := resp.ContentLength(); l >= 0 {
@@ -98,6 +130,15 @@ func (resp *Response) Read(r *bufio.Reader) error {
 	}
 
 	return nil
+}
+
+// responseMustHaveBody reports whether a response to method with the given
+// status code can carry a message body.
+func responseMustHaveBody(code int, method string) bool {
+	if method == http.MethodHead {
+		return false
+	}
+	return code >= 200 && code != 204 && code != 304
 }
 
 func (resp *Response) ReadVersion(r *bufio.Reader) (Version, error) {
