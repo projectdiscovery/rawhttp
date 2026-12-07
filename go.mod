@@ -36,7 +36,7 @@ require (
 	github.com/modern-go/reflect2 v1.0.2 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/projectdiscovery/blackrock v0.0.4 // indirect
-	github.com/projectdiscovery/hmap v0.0.106 // indirect
+	github.com/projectdiscovery/hmap v0.0.107 // indirect
 	github.com/projectdiscovery/networkpolicy v0.1.60 // indirect
 	github.com/projectdiscovery/retryabledns v1.0.121 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
