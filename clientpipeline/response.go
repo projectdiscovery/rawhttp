@@ -74,6 +74,11 @@ func (resp *Response) Read(r *bufio.Reader) error {
 	return resp.ReadWithMethod(r, "")
 }
 
+// ReadMethod is an alias for ReadWithMethod.
+func (resp *Response) ReadMethod(r *bufio.Reader, method string) error {
+	return resp.ReadWithMethod(r, method)
+}
+
 // maxInterimResponses bounds the 1xx responses read before a final response,
 // as net/http does, so a server cannot keep the reader looping.
 const maxInterimResponses = client.MaxInterimResponses
@@ -257,10 +262,6 @@ func (resp *Response) ReadHeader(r *bufio.Reader) (string, string, bool, error) 
 }
 
 func (resp *Response) ReadBody(r *bufio.Reader) io.Reader {
-	if client.IsBodyless("", resp.Status.Code) {
-		resp.body = nil
-		return http.NoBody
-	}
 	l := resp.ContentLength()
 	if l > 0 {
 		resp.body = make([]byte, l)

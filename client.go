@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	nurl "net/url"
 	"strings"
 	"time"
 
@@ -185,8 +186,17 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 	follow := redirectstatus.FollowRedirects || options.FollowHostRedirects
 	if resp.Status.IsRedirect() && follow && redirectstatus.Current <= redirectstatus.MaxRedirects {
 		loc := headerValue(r.Header, "Location")
-		if strings.HasPrefix(loc, "/") {
+		switch {
+		case strings.HasPrefix(loc, "//"):
+			// scheme-relative reference: keep host and port, inherit the scheme
+			loc = protocol + ":" + loc
+		case strings.HasPrefix(loc, "/"):
 			loc = fmt.Sprintf("%s://%s%s", protocol, host, loc)
+		case loc != "":
+			// relative reference: resolve it against the request URL
+			if ref, err := nurl.Parse(loc); err == nil && !ref.IsAbs() {
+				loc = u.ResolveReference(ref).String()
+			}
 		}
 
 		if options.FollowHostRedirects && !dialsTo(loc, protocol, host) {
