@@ -10,6 +10,8 @@ import (
 	"net/http/httputil"
 	"strconv"
 	"strings"
+
+	"github.com/projectdiscovery/rawhttp/client"
 )
 
 // Response represents an RFC2616 response.
@@ -66,61 +68,70 @@ type Status struct {
 	Reason string
 }
 
+// Read reads a response from r. It cannot tell a response to HEAD from
+// others, so prefer ReadWithMethod when the request method is known.
 func (resp *Response) Read(r *bufio.Reader) error {
-	return resp.ReadMethod(r, "")
+	return resp.ReadWithMethod(r, "")
 }
 
-// ReadMethod reads a response like Read, using the request method to tell
-// that a response carries no body. Responses to HEAD never do, and neither
-// do 1xx, 204 and 304 responses (RFC 9110 s6.3 and s6.4.1); their
-// Content-Length describes what a GET would have returned, so waiting for
-// those bytes would stall the connection and misalign every pipelined
-// response after it. Interim 1xx responses (except 101) are skipped.
+// ReadMethod is an alias for ReadWithMethod.
 func (resp *Response) ReadMethod(r *bufio.Reader, method string) error {
-	var (
-		version Version
-		code    int
-		msg     string
-		headers []Header
-		err     error
-	)
-	for {
-		version, code, msg, err = resp.ReadStatusLine(r)
-		if err != nil {
-			return fmt.Errorf("ReadStatusLine: %v", err)
-		}
-		headers = headers[:0]
-		for {
-			var key, value string
-			var done bool
-			key, value, done, err = resp.ReadHeader(r)
-			if err != nil || done {
-				break
-			}
-			if key == "" {
-				// empty header values are valid, rfc 2616 s4.2.
-				err = errors.New("invalid header") //nolint
-				break
-			}
-			headers = append(headers, Header{key, value})
-		}
+	return resp.ReadWithMethod(r, method)
+}
 
-		// interim 1xx responses (except 101 Switching Protocols) precede
-		// the final response; skip them
-		if code < 100 || code >= 200 || code == 101 {
+// maxInterimResponses bounds the 1xx responses read before a final response,
+// as net/http does, so a server cannot keep the reader looping.
+const maxInterimResponses = client.MaxInterimResponses
+
+// ReadWithMethod reads the response to a request with method from r. A
+// response that cannot carry a body (RFC 9112 section 6.3) gets an empty
+// Body and leaves r at the start of the next response. Interim 1xx responses
+// other than 101 Switching Protocols belong to the same request, so they are
+// skipped and the final response is returned (RFC 9110 section 15.2).
+func (resp *Response) ReadWithMethod(r *bufio.Reader, method string) error {
+	for interim := 0; ; interim++ {
+		if err := resp.readWithMethod(r, method); err != nil {
+			return err
+		}
+		if !client.IsInterim(resp.Status.Code) {
+			return nil
+		}
+		if interim == maxInterimResponses {
+			return fmt.Errorf("too many 1xx informational responses")
+		}
+	}
+}
+
+func (resp *Response) readWithMethod(r *bufio.Reader, method string) error {
+	version, code, msg, err := resp.ReadStatusLine(r)
+	var headers []Header
+	if err != nil {
+		return fmt.Errorf("ReadStatusLine: %v", err)
+	}
+	for {
+		var key, value string
+		var done bool
+		key, value, done, err = resp.ReadHeader(r)
+		if err != nil || done {
 			break
 		}
+		if key == "" {
+			// empty header values are valid, rfc 2616 s4.2.
+			err = errors.New("invalid header") //nolint
+			break
+		}
+		headers = append(headers, Header{key, value})
 	}
 
 	resp.Version = version
 	resp.Status = Status{Code: code, Reason: msg}
 	resp.Headers = headers
-
-	if !responseMustHaveBody(code, method) {
-		resp.Body = bytes.NewReader(nil)
+	if client.IsBodyless(method, code) {
+		// keep the reported Content-Length header, but read no body
+		resp.body = nil
+		resp.Body = http.NoBody
 		return nil
 	}
-
 	resp.Body = resp.ReadBody(r)
 
 	if l := resp.ContentLength(); l >= 0 {
@@ -130,15 +141,6 @@ func (resp *Response) ReadMethod(r *bufio.Reader, method string) error {
 	}
 
 	return nil
-}
-
-// responseMustHaveBody reports whether a response to method with the given
-// status code can carry a message body.
-func responseMustHaveBody(code int, method string) bool {
-	if method == http.MethodHead {
-		return false
-	}
-	return code >= 200 && code != 204 && code != 304
 }
 
 func (resp *Response) ReadVersion(r *bufio.Reader) (Version, error) {
