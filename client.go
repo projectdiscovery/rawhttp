@@ -98,7 +98,7 @@ func (c *Client) DoRaw(method, url, uripath string, headers map[string][]string,
 func (c *Client) DoRawWithOptions(method, url, uripath string, headers map[string][]string, body io.Reader, options *Options) (*http.Response, error) {
 	redirectstatus := &RedirectStatus{
 		FollowRedirects: options.FollowRedirects,
-		MaxRedirects:    c.Options.MaxRedirects,
+		MaxRedirects:    options.MaxRedirects,
 	}
 	return c.do(method, url, uripath, headers, body, redirectstatus, options)
 }
@@ -184,7 +184,7 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 	}
 
 	follow := redirectstatus.FollowRedirects || options.FollowHostRedirects
-	if resp.Status.IsRedirect() && follow && redirectstatus.Current <= redirectstatus.MaxRedirects {
+	if resp.Status.IsRedirect() && follow && redirectstatus.Current < redirectstatus.MaxRedirects {
 		loc := headerValue(r.Header, "Location")
 		switch {
 		case strings.HasPrefix(loc, "//"):

@@ -188,5 +188,8 @@ func DumpRequestRaw(method, url, uripath string, headers map[string][]string, bo
 		b.Write(body)
 	}
 
-	return []byte(strings.ReplaceAll(b.String(), "\n", client.NewLine)), nil
+	// Line endings were already written as CRLF above; a final
+	// ReplaceAll("\n", "\r\n") used to double every CR and rewrite lone
+	// newlines inside the body.
+	return []byte(b.String()), nil
 }
