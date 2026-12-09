@@ -168,6 +168,10 @@ type PipelineClient struct {
 	WriteBufferSize     int
 	ReadTimeout         time.Duration
 	WriteTimeout        time.Duration
+	// MaxBodySize is the most of a response body that is read into memory. A
+	// longer body is returned as far as this limit and the connection is
+	// closed after that response. Zero uses DefaultMaxBodySize.
+	MaxBodySize int64
 
 	connClients     []*pipelineConnClient
 	connClientsLock sync.Mutex
@@ -186,6 +190,9 @@ type pipelineConnClient struct {
 	WriteBufferSize     int
 	ReadTimeout         time.Duration
 	WriteTimeout        time.Duration
+	// MaxBodySize is the most of a response body that is read into memory,
+	// copied from PipelineClient.
+	MaxBodySize int64
 
 	workPool sync.Pool
 
@@ -303,6 +310,7 @@ func (c *PipelineClient) newConnClient() *pipelineConnClient {
 		WriteBufferSize:     c.WriteBufferSize,
 		ReadTimeout:         c.ReadTimeout,
 		WriteTimeout:        c.WriteTimeout,
+		MaxBodySize:         c.MaxBodySize,
 	}
 	c.connClients = append(c.connClients, cc)
 	return cc
@@ -326,30 +334,28 @@ func (c *pipelineConnClient) init() {
 		go func() {
 			// Keep restarting the worker if it fails (connection errors for example).
 			for {
-				if err := c.worker(); isDialError(err) {
+				if dialErr, ok := errors.AsType[*dialError](c.worker()); ok {
 					// no connection was made, so no request has seen an error
 					// yet: fail the one waiting for it
-					var dialErr *dialError
-					errors.As(err, &dialErr)
 					w := <-c.chW
 					w.err = dialErr.error
 					w.done <- struct{}{}
-				} else {
-					// A connection error has gone to the request that hit it
-					// and the rest of the pipeline. Requests queued since get
-					// a new connection; with none, the worker stops.
-					c.chLock.Lock()
-					// Clear the queues on stop so the next Do starts a new worker.
-					stop := len(c.chR) == 0 && len(c.chW) == 0
-					if stop {
-						c.chR = nil
-						c.chW = nil
-					}
-					c.chLock.Unlock()
+					continue
+				}
+				// A connection error has gone to the request that hit it
+				// and the rest of the pipeline. Requests queued since get
+				// a new connection; with none, the worker stops.
+				c.chLock.Lock()
+				// Clear the queues on stop so the next Do starts a new worker.
+				stop := len(c.chR) == 0 && len(c.chW) == 0
+				if stop {
+					c.chR = nil
+					c.chW = nil
+				}
+				c.chLock.Unlock()
 
-					if stop {
-						break
-					}
+				if stop {
+					break
 				}
 			}
 		}()
@@ -567,7 +573,15 @@ func (c *pipelineConnClient) reader(conn net.Conn, stopCh <-chan struct{}, faile
 				return err
 			}
 		}
-		if err = w.resp.ReadWithMethod(br, w.req.Method); err != nil {
+		if err = w.resp.readWithMethodLimit(br, w.req.Method, c.MaxBodySize); err != nil {
+			if errors.Is(err, errBodyTooLarge) {
+				// The response is answered with what was read. The rest of the
+				// body is not read, so the connection cannot carry the next
+				// response: stop it, and the requests queued behind this one
+				// fail with errPipelineConnStopped and retry on a new one.
+				w.done <- struct{}{}
+				return nil
+			}
 			w.err = err
 			*failed = w
 			return err
@@ -599,11 +613,6 @@ func (c *pipelineConnClient) PendingRequests() int {
 type dialError struct{ error }
 
 func (e *dialError) Unwrap() error { return e.error }
-
-func isDialError(err error) bool {
-	var dialErr *dialError
-	return errors.As(err, &dialErr)
-}
 
 var errPipelineConnStopped = errors.New("pipeline connection has been stopped")
 

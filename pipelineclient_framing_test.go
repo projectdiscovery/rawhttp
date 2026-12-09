@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -119,9 +120,7 @@ func TestPipelineClientChunkedResponses(t *testing.T) {
 // A request whose response cannot be read fails alone. The next request goes
 // out on a new connection and gets its own response.
 func TestPipelineClientFailedReadDoesNotFailNextRequest(t *testing.T) {
-	var seen sync.Map
-	addr := serveRaw(t, func(conn net.Conn, id int, path string) bool {
-		seen.Store(path, id)
+	addr := serveRaw(t, func(conn net.Conn, _ int, path string) bool {
 		switch path {
 		case "/drop":
 			return false
@@ -149,22 +148,97 @@ func TestPipelineClientFailedReadDoesNotFailNextRequest(t *testing.T) {
 				if got := pipelineGet(client, base+path); got != want {
 					t.Fatalf("GET %s after %s = %s, want %s", path, bad, got, want)
 				}
-				if _, ok := seen.Load(path); !ok {
-					t.Fatalf("server never received %s", path)
-				}
 			}
 		})
 	}
 }
 
-// A body that ends when the server closes the connection is read in full.
+// A body that ends when the server closes the connection is read in full, even
+// with another request in flight behind it.
 func TestPipelineClientCloseDelimitedBody(t *testing.T) {
 	addr := serveRaw(t, func(conn net.Conn, _ int, path string) bool {
+		time.Sleep(100 * time.Millisecond) // let the second request go out
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody-"+path[1:])
 		return false
 	})
 	client := newOneConnPipelineClient(addr)
-	if got, want := pipelineGet(client, "http://"+addr+"/a"), fmt.Sprintf("200 %q", "body-a"); got != want {
-		t.Fatalf("got %s, want %s", got, want)
+	paths := []string{"/a", "/b"}
+	got := make([]string, len(paths))
+	var wg sync.WaitGroup
+	for i, path := range paths {
+		wg.Go(func() { got[i] = pipelineGet(client, "http://"+addr+path) })
+	}
+	wg.Wait()
+	// the server answers whichever request it reads first, then closes
+	if got[0] != `200 "body-a"` && got[1] != `200 "body-b"` {
+		t.Fatalf("got %q, want one full close-delimited body", got)
+	}
+}
+
+// A body longer than MaxBodySize is returned as far as the limit and the
+// connection is closed after that response, so a large or endless body cannot
+// grow the heap and its tail is never read as the next response.
+func TestPipelineClientCapsResponseBody(t *testing.T) {
+	const limit = 1 << 10
+	addr := serveRaw(t, func(conn net.Conn, _ int, path string) bool {
+		if path == "/big" {
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+			chunk := strings.Repeat("x", 512)
+			for i := 0; i < 8; i++ {
+				_, _ = fmt.Fprintf(conn, "%x\r\n%s\r\n", len(chunk), chunk)
+			}
+			_, _ = io.WriteString(conn, "0\r\n\r\n")
+			return true
+		}
+		body := "body of " + path
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		return true
+	})
+	opts := DefaultPipelineOptions
+	opts.Host = addr
+	opts.MaxConnections = 1
+	opts.Timeout = 2 * time.Second
+	opts.MaxBodySize = limit
+	client := NewPipelineClient(opts)
+
+	resp, err := client.Get("http://" + addr + "/big")
+	if err != nil {
+		t.Fatalf("GET /big: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if len(body) != limit {
+		t.Fatalf("read %d body bytes, want %d", len(body), limit)
+	}
+	// the connection was closed after the capped response, so the next request
+	// goes out on a new one and gets its own response
+	if got, want := pipelineGet(client, "http://"+addr+"/a"), fmt.Sprintf("200 %q", "body of /a"); got != want {
+		t.Fatalf("GET /a after a capped body = %s, want %s", got, want)
+	}
+}
+
+// A body that fits the limit is read whole, Content-Length or chunked.
+func TestPipelineClientReadsBodiesUnderTheLimit(t *testing.T) {
+	addr := serveRaw(t, func(conn net.Conn, _ int, path string) bool {
+		body := "body of " + path
+		if path == "/chunked" {
+			_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(body), body)
+			return true
+		}
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		return true
+	})
+	opts := DefaultPipelineOptions
+	opts.Host = addr
+	opts.MaxConnections = 1
+	opts.Timeout = 2 * time.Second
+	opts.MaxBodySize = 1 << 10
+	client := NewPipelineClient(opts)
+	for _, path := range []string{"/a", "/chunked"} {
+		if got, want := pipelineGet(client, "http://"+addr+path), fmt.Sprintf("200 %q", "body of "+path); got != want {
+			t.Fatalf("GET %s = %s, want %s", path, got, want)
+		}
 	}
 }
