@@ -43,6 +43,7 @@ func newSchemeClient(options PipelineOptions, isTLS bool) *clientpipeline.Pipeli
 		// also bounds the TLS handshake, which otherwise has no deadline
 		// when a request larger than the write buffer triggers it
 		WriteTimeout: options.Timeout,
+		MaxBodySize:  options.MaxBodySize,
 		IsTLS:        isTLS,
 	}
 	if isTLS {

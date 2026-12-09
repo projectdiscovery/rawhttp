@@ -168,6 +168,10 @@ type PipelineClient struct {
 	WriteBufferSize     int
 	ReadTimeout         time.Duration
 	WriteTimeout        time.Duration
+	// MaxBodySize is the most of a response body that is read into memory. A
+	// longer body is returned as far as this limit and the connection is
+	// closed after that response. Zero uses DefaultMaxBodySize.
+	MaxBodySize int64
 
 	connClients     []*pipelineConnClient
 	connClientsLock sync.Mutex
@@ -186,6 +190,9 @@ type pipelineConnClient struct {
 	WriteBufferSize     int
 	ReadTimeout         time.Duration
 	WriteTimeout        time.Duration
+	// MaxBodySize is the most of a response body that is read into memory,
+	// copied from PipelineClient.
+	MaxBodySize int64
 
 	workPool sync.Pool
 
@@ -303,6 +310,7 @@ func (c *PipelineClient) newConnClient() *pipelineConnClient {
 		WriteBufferSize:     c.WriteBufferSize,
 		ReadTimeout:         c.ReadTimeout,
 		WriteTimeout:        c.WriteTimeout,
+		MaxBodySize:         c.MaxBodySize,
 	}
 	c.connClients = append(c.connClients, cc)
 	return cc
@@ -326,23 +334,28 @@ func (c *pipelineConnClient) init() {
 		go func() {
 			// Keep restarting the worker if it fails (connection errors for example).
 			for {
-				if err := c.worker(); err != nil {
+				if dialErr, ok := errors.AsType[*dialError](c.worker()); ok {
+					// no connection was made, so no request has seen an error
+					// yet: fail the one waiting for it
 					w := <-c.chW
-					w.err = err
+					w.err = dialErr.error
 					w.done <- struct{}{}
-				} else {
-					c.chLock.Lock()
-					// Clear the queues on stop so the next Do starts a new worker.
-					stop := len(c.chR) == 0 && len(c.chW) == 0
-					if stop {
-						c.chR = nil
-						c.chW = nil
-					}
-					c.chLock.Unlock()
+					continue
+				}
+				// A connection error has gone to the request that hit it
+				// and the rest of the pipeline. Requests queued since get
+				// a new connection; with none, the worker stops.
+				c.chLock.Lock()
+				// Clear the queues on stop so the next Do starts a new worker.
+				stop := len(c.chR) == 0 && len(c.chW) == 0
+				if stop {
+					c.chR = nil
+					c.chW = nil
+				}
+				c.chLock.Unlock()
 
-					if stop {
-						break
-					}
+				if stop {
+					break
 				}
 			}
 		}()
@@ -353,19 +366,23 @@ func (c *pipelineConnClient) worker() error {
 	tlsConfig := c.cachedTLSConfig()
 	conn, err := dialAddr(c.Addr, c.Dial, c.DialDualStack, c.IsTLS, tlsConfig, c.WriteTimeout)
 	if err != nil {
-		return err
+		return &dialError{err}
 	}
 
 	// Start reader and writer
+	// A request that fails on the connection is answered only after the
+	// connection is torn down: its caller may send the next request at once,
+	// and that one must go to a new connection, not to this one.
+	var failedW, failedR *pipelineWork
 	stopW := make(chan struct{})
 	doneW := make(chan error)
 	go func() {
-		doneW <- c.writer(conn, stopW)
+		doneW <- c.writer(conn, stopW, &failedW)
 	}()
 	stopR := make(chan struct{})
 	doneR := make(chan error)
 	go func() {
-		doneR <- c.reader(conn, stopR)
+		doneR <- c.reader(conn, stopR, &failedR)
 	}()
 
 	// Wait until reader and writer are stopped
@@ -385,6 +402,11 @@ func (c *pipelineConnClient) worker() error {
 		w := <-c.chR
 		w.err = errPipelineConnStopped
 		w.done <- struct{}{}
+	}
+	for _, w := range []*pipelineWork{failedW, failedR} {
+		if w != nil {
+			w.done <- struct{}{}
+		}
 	}
 
 	return err
@@ -406,7 +428,9 @@ func (c *pipelineConnClient) cachedTLSConfig() *tls.Config {
 	return cfg
 }
 
-func (c *pipelineConnClient) writer(conn net.Conn, stopCh <-chan struct{}) error {
+// writer sends the queued requests. The request that fails on the connection is
+// stored in failed, with its error, for worker to answer.
+func (c *pipelineConnClient) writer(conn net.Conn, stopCh <-chan struct{}, failed **pipelineWork) error {
 	writeBufferSize := c.WriteBufferSize
 	if writeBufferSize <= 0 {
 		writeBufferSize = defaultWriteBufferSize
@@ -468,13 +492,13 @@ func (c *pipelineConnClient) writer(conn net.Conn, stopCh <-chan struct{}) error
 			currentTime := time.Now()
 			if err = conn.SetWriteDeadline(currentTime.Add(writeTimeout)); err != nil {
 				w.err = err
-				w.done <- struct{}{}
+				*failed = w
 				return err
 			}
 		}
 		if err = w.req.Write(bw); err != nil {
 			w.err = err
-			w.done <- struct{}{}
+			*failed = w
 			return err
 		}
 		if flushTimerCh == nil && (len(chW) == 0 || len(chR) == cap(chR)) {
@@ -501,7 +525,7 @@ func (c *pipelineConnClient) writer(conn net.Conn, stopCh <-chan struct{}) error
 			case <-flushTimerCh:
 				if err = bw.Flush(); err != nil {
 					w.err = err
-					w.done <- struct{}{}
+					*failed = w
 					return err
 				}
 				flushTimerCh = nil
@@ -511,7 +535,9 @@ func (c *pipelineConnClient) writer(conn net.Conn, stopCh <-chan struct{}) error
 	}
 }
 
-func (c *pipelineConnClient) reader(conn net.Conn, stopCh <-chan struct{}) error {
+// reader reads the responses. The request that fails on the connection is
+// stored in failed, with its error, for worker to answer.
+func (c *pipelineConnClient) reader(conn net.Conn, stopCh <-chan struct{}, failed **pipelineWork) error {
 	readBufferSize := c.ReadBufferSize
 	if readBufferSize <= 0 {
 		readBufferSize = defaultReadBufferSize
@@ -543,13 +569,21 @@ func (c *pipelineConnClient) reader(conn net.Conn, stopCh <-chan struct{}) error
 			currentTime := time.Now()
 			if err = conn.SetReadDeadline(currentTime.Add(readTimeout)); err != nil {
 				w.err = err
-				w.done <- struct{}{}
+				*failed = w
 				return err
 			}
 		}
-		if err = w.resp.ReadWithMethod(br, w.req.Method); err != nil {
+		if err = w.resp.readWithMethodLimit(br, w.req.Method, c.MaxBodySize); err != nil {
+			if errors.Is(err, errBodyTooLarge) {
+				// The response is answered with what was read. The rest of the
+				// body is not read, so the connection cannot carry the next
+				// response: stop it, and the requests queued behind this one
+				// fail with errPipelineConnStopped and retry on a new one.
+				w.done <- struct{}{}
+				return nil
+			}
 			w.err = err
-			w.done <- struct{}{}
+			*failed = w
 			return err
 		}
 
@@ -574,6 +608,11 @@ func (c *pipelineConnClient) PendingRequests() int {
 	c.chLock.Unlock()
 	return n
 }
+
+// dialError is the error of a worker that could not connect.
+type dialError struct{ error }
+
+func (e *dialError) Unwrap() error { return e.error }
 
 var errPipelineConnStopped = errors.New("pipeline connection has been stopped")
 

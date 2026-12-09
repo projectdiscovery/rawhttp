@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httputil"
 	"strconv"
 	"strings"
 
@@ -19,9 +18,26 @@ type Response struct {
 	Version
 	Status
 	Headers []Header
-	body    []byte
-	Body    io.Reader
+	// BodyTruncated is set when the body was longer than the client's
+	// MaxBodySize and only its first MaxBodySize bytes were read. The
+	// connection is closed after such a response.
+	BodyTruncated bool
+	body          []byte
+	Body          io.Reader
 }
+
+// errInvalidHeaderLine marks a header line that does not parse, as opposed to a
+// read error on the connection.
+var errInvalidHeaderLine = errors.New("invalid header line")
+
+// DefaultMaxBodySize is the most of a response body a client reads into memory
+// unless it is given another limit.
+const DefaultMaxBodySize int64 = 10 << 20
+
+// errBodyTooLarge reports that a body went past the client's MaxBodySize. The
+// reader treats it as the end of this response and stops the connection, since
+// the rest of the body would otherwise be read as the next response.
+var errBodyTooLarge = errors.New("response body is longer than MaxBodySize")
 
 // ContentLength returns the length of the body. If the body length is not known
 // ContentLength will return -1.
@@ -49,13 +65,14 @@ func (r *Response) CloseRequested() bool {
 }
 
 // TransferEncoding returns the transfer encoding this message was transmitted with.
-// If not is specified by the sender, "identity" is assumed.
+// It is "chunked" when chunked is the last coding listed (RFC 9112 section 6.1),
+// and "identity" otherwise.
 func (r *Response) TransferEncoding() string {
 	for _, h := range r.Headers {
 		if strings.EqualFold(h.Key, "Transfer-Encoding") {
-			switch h.Value {
-			case "identity", "chunked":
-				return h.Value
+			codings := strings.Split(h.Value, ",")
+			if strings.EqualFold(strings.TrimSpace(codings[len(codings)-1]), "chunked") {
+				return "chunked"
 			}
 		}
 	}
@@ -89,8 +106,12 @@ const maxInterimResponses = client.MaxInterimResponses
 // other than 101 Switching Protocols belong to the same request, so they are
 // skipped and the final response is returned (RFC 9110 section 15.2).
 func (resp *Response) ReadWithMethod(r *bufio.Reader, method string) error {
+	return resp.readWithMethodLimit(r, method, DefaultMaxBodySize)
+}
+
+func (resp *Response) readWithMethodLimit(r *bufio.Reader, method string, maxBodySize int64) error {
 	for interim := 0; ; interim++ {
-		if err := resp.readWithMethod(r, method); err != nil {
+		if err := resp.readWithMethod(r, method, maxBodySize); err != nil {
 			return err
 		}
 		if !client.IsInterim(resp.Status.Code) {
@@ -102,7 +123,7 @@ func (resp *Response) ReadWithMethod(r *bufio.Reader, method string) error {
 	}
 }
 
-func (resp *Response) readWithMethod(r *bufio.Reader, method string) error {
+func (resp *Response) readWithMethod(r *bufio.Reader, method string, maxBodySize int64) error {
 	version, code, msg, err := resp.ReadStatusLine(r)
 	var headers []Header
 	if err != nil {
@@ -112,13 +133,21 @@ func (resp *Response) readWithMethod(r *bufio.Reader, method string) error {
 		var key, value string
 		var done bool
 		key, value, done, err = resp.ReadHeader(r)
-		if err != nil || done {
+		if err != nil {
+			// A line that is not a header, such as a repeated status line,
+			// keeps its framing: skip it and read on to the blank line. A read
+			// error still fails the response.
+			if errors.Is(err, errInvalidHeaderLine) {
+				continue
+			}
+			return fmt.Errorf("ReadHeader: %v", err)
+		}
+		if done {
 			break
 		}
 		if key == "" {
 			// empty header values are valid, rfc 2616 s4.2.
-			err = errors.New("invalid header") //nolint
-			break
+			return errors.New("invalid header") //nolint
 		}
 		headers = append(headers, Header{key, value})
 	}
@@ -132,15 +161,122 @@ func (resp *Response) readWithMethod(r *bufio.Reader, method string) error {
 		resp.Body = http.NoBody
 		return nil
 	}
-	resp.Body = resp.ReadBody(r)
 
-	if l := resp.ContentLength(); l >= 0 {
-		resp.Body = io.LimitReader(resp.Body, l)
-	} else if resp.TransferEncoding() == "chunked" {
-		resp.Body = httputil.NewChunkedReader(resp.Body)
+	// The body is read here, in full, and not left in r for the caller: the
+	// next response on the connection starts right after it, and is read by
+	// the same goroutine that reads this one.
+	body, err := resp.readFullBody(r, maxBodySize)
+	resp.body = body
+	resp.Body = bytes.NewReader(body)
+	if errors.Is(err, errBodyTooLarge) {
+		resp.BodyTruncated = true
 	}
+	return err
+}
 
-	return nil
+// readFullBody reads the body that follows the headers of resp: chunked, with
+// its trailers, up to Content-Length, or else up to the end of the connection.
+// Transfer-Encoding wins over Content-Length (RFC 9112 section 6.3).
+func (resp *Response) readFullBody(r *bufio.Reader, maxBodySize int64) ([]byte, error) {
+	if maxBodySize <= 0 {
+		maxBodySize = DefaultMaxBodySize
+	}
+	if resp.TransferEncoding() == "chunked" {
+		return readChunkedBody(r, maxBodySize)
+	}
+	if l := resp.ContentLength(); l >= 0 {
+		// no preallocation: the length is the server's claim. A body cut short
+		// by the end of the connection is returned as far as it came.
+		if l > maxBodySize {
+			body, err := io.ReadAll(io.LimitReader(r, maxBodySize))
+			if err != nil {
+				return body, err
+			}
+			return body, errBodyTooLarge
+		}
+		return io.ReadAll(io.LimitReader(r, l))
+	}
+	// the length is unknown, so read one byte past the limit to tell a body
+	// that ends there from one that goes on
+	body, err := io.ReadAll(io.LimitReader(r, maxBodySize+1))
+	if err != nil {
+		return body, err
+	}
+	if int64(len(body)) > maxBodySize {
+		return body[:maxBodySize], errBodyTooLarge
+	}
+	return body, nil
+}
+
+// readChunkedBody decodes a chunked body and reads past its trailers, so r is
+// left at the start of the next message.
+func readChunkedBody(r *bufio.Reader, maxBodySize int64) ([]byte, error) {
+	var body bytes.Buffer
+	for {
+		line, err := readChunkLine(r)
+		if err != nil {
+			return body.Bytes(), err
+		}
+		size := strings.TrimSpace(line)
+		if i := strings.IndexByte(size, ';'); i >= 0 {
+			size = strings.TrimSpace(size[:i])
+		}
+		n, err := strconv.ParseUint(size, 16, 63)
+		if err != nil {
+			return body.Bytes(), fmt.Errorf("invalid chunk size %q", size)
+		}
+		if n == 0 {
+			// trailer fields, then an empty line
+			for {
+				line, err := readChunkLine(r)
+				if err != nil {
+					return body.Bytes(), err
+				}
+				if line == "\r\n" || line == "\n" {
+					return body.Bytes(), nil
+				}
+			}
+		}
+		if remaining := maxBodySize - int64(body.Len()); int64(n) > remaining {
+			// read what still fits and stop: the rest of the body is not read,
+			// and the connection is closed after this response
+			if _, err := io.CopyN(&body, r, remaining); err != nil {
+				return body.Bytes(), unexpectedEOF(err)
+			}
+			return body.Bytes(), errBodyTooLarge
+		}
+		if _, err := io.CopyN(&body, r, int64(n)); err != nil {
+			return body.Bytes(), unexpectedEOF(err)
+		}
+		line, err = readChunkLine(r)
+		if err != nil {
+			return body.Bytes(), err
+		}
+		if line != "\r\n" && line != "\n" {
+			return body.Bytes(), errors.New("chunk is not followed by a line break")
+		}
+	}
+}
+
+// readChunkLine reads one chunk-size or trailer line. ReadSlice bounds the line
+// to the read buffer instead of growing a string until a newline arrives, the
+// same limit httputil.NewChunkedReader applies.
+func readChunkLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadSlice('\n')
+	if err != nil {
+		if errors.Is(err, bufio.ErrBufferFull) {
+			return "", fmt.Errorf("chunk line too long")
+		}
+		return "", unexpectedEOF(err)
+	}
+	return string(line), nil
+}
+
+func unexpectedEOF(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func (resp *Response) ReadVersion(r *bufio.Reader) (Version, error) {
@@ -256,7 +392,7 @@ func (resp *Response) ReadHeader(r *bufio.Reader) (string, string, bool, error) 
 	}
 	v := bytes.SplitN(line, []byte(":"), 2)
 	if len(v) != 2 {
-		return "", "", false, fmt.Errorf("invalid header line: %q", line)
+		return "", "", false, fmt.Errorf("%w: %q", errInvalidHeaderLine, line)
 	}
 	return string(bytes.TrimSpace(v[0])), string(bytes.TrimSpace(v[1])), false, nil
 }

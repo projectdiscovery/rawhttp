@@ -14,6 +14,11 @@ type PipelineOptions struct {
 	MaxConnections      int
 	MaxPendingRequests  int
 	AutomaticHostHeader bool
+	// MaxBodySize is the most of a response body that is read into memory. A
+	// longer body is returned as far as this limit, with Response.BodyTruncated
+	// set, and the connection is closed after that response. Zero uses
+	// clientpipeline.DefaultMaxBodySize.
+	MaxBodySize int64
 }
 
 // DefaultPipelineOptions is the default options for pipelined http client
@@ -22,4 +27,5 @@ var DefaultPipelineOptions = PipelineOptions{
 	MaxConnections:      5,
 	MaxPendingRequests:  100,
 	AutomaticHostHeader: true,
+	MaxBodySize:         clientpipeline.DefaultMaxBodySize,
 }
