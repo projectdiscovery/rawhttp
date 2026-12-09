@@ -15,7 +15,7 @@ func fakeServer(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -23,7 +23,7 @@ func fakeServer(t *testing.T) string {
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
 				line, _ := r.ReadString('\n')
 				for {
@@ -33,9 +33,9 @@ func fakeServer(t *testing.T) string {
 					}
 				}
 				if strings.HasPrefix(line, "GET /a ") || strings.HasPrefix(line, "HEAD /a ") {
-					fmt.Fprintf(c, "HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n")
+					_, _ = fmt.Fprintf(c, "HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n")
 				} else {
-					fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+					_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
 				}
 			}(c)
 		}
@@ -65,7 +65,7 @@ func TestMaxRedirectsZeroDoesNotFollow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("MaxRedirects=0 should return the 302, got %d", resp.StatusCode)
 	}
@@ -79,7 +79,7 @@ func TestDoRawWithOptionsUsesPerRequestMaxRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("per-request MaxRedirects=0 should return the 302, got %d", resp.StatusCode)
 	}
