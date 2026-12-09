@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httputil"
 	"strconv"
 	"strings"
 
@@ -49,13 +48,14 @@ func (r *Response) CloseRequested() bool {
 }
 
 // TransferEncoding returns the transfer encoding this message was transmitted with.
-// If not is specified by the sender, "identity" is assumed.
+// It is "chunked" when chunked is the last coding listed (RFC 9112 section 6.1),
+// and "identity" otherwise.
 func (r *Response) TransferEncoding() string {
 	for _, h := range r.Headers {
 		if strings.EqualFold(h.Key, "Transfer-Encoding") {
-			switch h.Value {
-			case "identity", "chunked":
-				return h.Value
+			codings := strings.Split(h.Value, ",")
+			if strings.EqualFold(strings.TrimSpace(codings[len(codings)-1]), "chunked") {
+				return "chunked"
 			}
 		}
 	}
@@ -112,13 +112,15 @@ func (resp *Response) readWithMethod(r *bufio.Reader, method string) error {
 		var key, value string
 		var done bool
 		key, value, done, err = resp.ReadHeader(r)
-		if err != nil || done {
+		if err != nil {
+			return fmt.Errorf("ReadHeader: %v", err)
+		}
+		if done {
 			break
 		}
 		if key == "" {
 			// empty header values are valid, rfc 2616 s4.2.
-			err = errors.New("invalid header") //nolint
-			break
+			return errors.New("invalid header") //nolint
 		}
 		headers = append(headers, Header{key, value})
 	}
@@ -132,15 +134,78 @@ func (resp *Response) readWithMethod(r *bufio.Reader, method string) error {
 		resp.Body = http.NoBody
 		return nil
 	}
-	resp.Body = resp.ReadBody(r)
 
-	if l := resp.ContentLength(); l >= 0 {
-		resp.Body = io.LimitReader(resp.Body, l)
-	} else if resp.TransferEncoding() == "chunked" {
-		resp.Body = httputil.NewChunkedReader(resp.Body)
+	// The body is read here, in full, and not left in r for the caller: the
+	// next response on the connection starts right after it, and is read by
+	// the same goroutine that reads this one.
+	body, err := resp.readFullBody(r)
+	resp.body = body
+	resp.Body = bytes.NewReader(body)
+	return err
+}
+
+// readFullBody reads the body that follows the headers of resp: chunked, with
+// its trailers, up to Content-Length, or else up to the end of the connection.
+// Transfer-Encoding wins over Content-Length (RFC 9112 section 6.3).
+func (resp *Response) readFullBody(r *bufio.Reader) ([]byte, error) {
+	if resp.TransferEncoding() == "chunked" {
+		return readChunkedBody(r)
 	}
+	if l := resp.ContentLength(); l >= 0 {
+		// no preallocation: the length is the server's claim. A body cut short
+		// by the end of the connection is returned as far as it came.
+		return io.ReadAll(io.LimitReader(r, l))
+	}
+	return io.ReadAll(r)
+}
 
-	return nil
+// readChunkedBody decodes a chunked body and reads past its trailers, so r is
+// left at the start of the next message.
+func readChunkedBody(r *bufio.Reader) ([]byte, error) {
+	var body bytes.Buffer
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return body.Bytes(), unexpectedEOF(err)
+		}
+		size := strings.TrimSpace(line)
+		if i := strings.IndexByte(size, ';'); i >= 0 {
+			size = strings.TrimSpace(size[:i])
+		}
+		n, err := strconv.ParseUint(size, 16, 63)
+		if err != nil {
+			return body.Bytes(), fmt.Errorf("invalid chunk size %q", size)
+		}
+		if n == 0 {
+			// trailer fields, then an empty line
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return body.Bytes(), unexpectedEOF(err)
+				}
+				if line == "\r\n" || line == "\n" {
+					return body.Bytes(), nil
+				}
+			}
+		}
+		if _, err := io.CopyN(&body, r, int64(n)); err != nil {
+			return body.Bytes(), unexpectedEOF(err)
+		}
+		line, err = r.ReadString('\n')
+		if err != nil {
+			return body.Bytes(), unexpectedEOF(err)
+		}
+		if line != "\r\n" && line != "\n" {
+			return body.Bytes(), errors.New("chunk is not followed by a line break")
+		}
+	}
+}
+
+func unexpectedEOF(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func (resp *Response) ReadVersion(r *bufio.Reader) (Version, error) {
