@@ -370,9 +370,10 @@ func (c *pipelineConnClient) worker() error {
 	}
 
 	// Start reader and writer
-	// A request that fails on the connection is answered only after the
-	// connection is torn down: its caller may send the next request at once,
-	// and that one must go to a new connection, not to this one.
+	// A request that ends the connection, by a failure or a body past
+	// MaxBodySize, is answered only after the connection is torn down: its
+	// caller may send the next request at once, and that one must go to a new
+	// connection, not to this one.
 	var failedW, failedR *pipelineWork
 	stopW := make(chan struct{})
 	doneW := make(chan error)
@@ -535,8 +536,9 @@ func (c *pipelineConnClient) writer(conn net.Conn, stopCh <-chan struct{}, faile
 	}
 }
 
-// reader reads the responses. The request that fails on the connection is
-// stored in failed, with its error, for worker to answer.
+// reader reads the responses. The request that ends the connection, by a
+// failure or a body past MaxBodySize, is stored in failed, with its error if
+// any, for worker to answer.
 func (c *pipelineConnClient) reader(conn net.Conn, stopCh <-chan struct{}, failed **pipelineWork) error {
 	readBufferSize := c.ReadBufferSize
 	if readBufferSize <= 0 {
@@ -575,11 +577,13 @@ func (c *pipelineConnClient) reader(conn net.Conn, stopCh <-chan struct{}, faile
 		}
 		if err = w.resp.readWithMethodLimit(br, w.req.Method, c.MaxBodySize); err != nil {
 			if errors.Is(err, errBodyTooLarge) {
-				// The response is answered with what was read. The rest of the
-				// body is not read, so the connection cannot carry the next
-				// response: stop it, and the requests queued behind this one
-				// fail with errPipelineConnStopped and retry on a new one.
-				w.done <- struct{}{}
+				// The response is answered with what was read, after the
+				// connection is torn down like a failed request. The rest of
+				// the body is not read, so the connection cannot carry the
+				// next response: stop it, and the requests queued behind this
+				// one fail with errPipelineConnStopped so their callers can
+				// retry them.
+				*failed = w
 				return nil
 			}
 			w.err = err
