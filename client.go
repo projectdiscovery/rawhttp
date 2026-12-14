@@ -1,10 +1,12 @@
 package rawhttp
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	nurl "net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -185,7 +187,9 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 
 	follow := redirectstatus.FollowRedirects || options.FollowHostRedirects
 	if resp.Status.IsRedirect() && follow && redirectstatus.Current < redirectstatus.MaxRedirects {
-		loc := headerValue(r.Header, "Location")
+		locationHeader := headerValue(r.Header, "Location")
+
+		loc := locationHeader
 		switch {
 		case strings.HasPrefix(loc, "//"):
 			// scheme-relative reference: keep host and port, inherit the scheme
@@ -199,16 +203,24 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 			}
 		}
 
-		if options.FollowHostRedirects && !dialsTo(loc, protocol, host) {
+		// Raw bytes were written for this origin, so they never leave it.
+		if (options.FollowHostRedirects || len(options.CustomRawBytes) > 0) && !dialsTo(loc, protocol, host) {
 			return r, nil
 		}
+
+		next, followable := hopOptions(options, locationHeader, resp.Status.Code)
+		if !followable {
+			return r, nil
+		}
+
 		// consume the response body
 		_, err := io.Copy(io.Discard, r.Body)
 		if err := firstErr(err, r.Body.Close()); err != nil {
 			return nil, err
 		}
 		redirectstatus.Current++
-		return c.do(method, loc, uripath, headers, body, redirectstatus, options)
+
+		return c.do(method, loc, uripath, headers, body, redirectstatus, next)
 	}
 
 	return r, err
@@ -241,6 +253,100 @@ func dialsTo(rawURL, protocol, addr string) bool {
 	p, a := dialTarget(rawURL, u.Host)
 
 	return p == protocol && a == addr
+}
+
+// hopOptions returns the options for the request that follows a redirect.
+// With CustomRawBytes, the hop changes only the request-target: Host, headers
+// and body are the caller's to write. It reports false when the redirect
+// cannot be followed that way. locationHeader is the Location as the server
+// sent it; it is resolved against the request-target that was sent, not
+// against the dialed URL.
+func hopOptions(options *Options, locationHeader string, code int) (*Options, bool) {
+	if len(options.CustomRawBytes) == 0 {
+		return options, true
+	}
+
+	raw, followable := redirectRawBytes(options.CustomRawBytes, locationHeader, code)
+	if !followable {
+		return nil, false
+	}
+
+	hop := *options
+	hop.CustomRawBytes = raw
+
+	return &hop, true
+}
+
+// redirectRawBytes returns raw with the request-target of its first request
+// line replaced by location, resolved against the target that was sent. It
+// reports false when changing the request-target alone cannot build the next
+// request, so the caller returns the redirect instead of following it. raw is
+// not modified.
+func redirectRawBytes(raw []byte, location string, code int) ([]byte, bool) {
+	method, target, followable := rawRequestTarget(raw, code)
+	if !followable {
+		return nil, false
+	}
+
+	next, resolved := resolveRawTarget(string(target), location)
+	if !resolved {
+		return nil, false
+	}
+
+	start := len(method) + 1
+
+	return slices.Concat(raw[:start], []byte(next), raw[start+len(target):]), true
+}
+
+// rawRequestTarget returns the method and the origin-form request-target of
+// the first request line of raw. It reports false for any other form, for a
+// line that is not "method SP target SP ...", and for a method that must not
+// be resent after a redirect with the given status code. GET and HEAD follow
+// on every code. Other methods follow only a 307 or 308, which keep the
+// method and body; a 301, 302 or 303 would need the method changed to GET and
+// the body dropped, which a raw hop cannot do.
+func rawRequestTarget(raw []byte, code int) ([]byte, []byte, bool) {
+	line, _, _ := bytes.Cut(raw, []byte("\n"))
+
+	method, rest, found := bytes.Cut(line, []byte(" "))
+	if !found {
+		return nil, nil, false
+	}
+
+	target, _, found := bytes.Cut(rest, []byte(" "))
+	if !found || !bytes.HasPrefix(target, []byte("/")) {
+		return nil, nil, false
+	}
+
+	keepsMethod := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
+	if m := string(method); !keepsMethod && m != http.MethodGet && m != http.MethodHead {
+		return nil, nil, false
+	}
+
+	return method, target, true
+}
+
+// resolveRawTarget resolves location against target and returns the result
+// as an origin-form request-target. The result is written into a request
+// line, so it must hold only visible ASCII. Anything net/url cannot
+// represent that way is refused.
+func resolveRawTarget(target, location string) (string, bool) {
+	base, err := nurl.ParseRequestURI(target)
+	if err != nil {
+		return "", false
+	}
+
+	ref, err := nurl.Parse(location)
+	if err != nil {
+		return "", false
+	}
+
+	next := base.ResolveReference(ref).RequestURI()
+	if !strings.HasPrefix(next, "/") || strings.ContainsFunc(next, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
+		return "", false
+	}
+
+	return next, true
 }
 
 // RedirectStatus is the current redirect status for the request

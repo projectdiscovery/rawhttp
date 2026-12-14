@@ -1,0 +1,441 @@
+package rawhttp
+
+import (
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	hop0     = "/hop0"
+	nextPath = "/next"
+	getHop0  = "GET /hop0 HTTP/1.1"
+	postHop0 = "POST /hop0 HTTP/1.1"
+
+	// rawGetHop0 asks for /hop0 with a Host that is not the server's, so a
+	// rewritten Host shows up in the server's record.
+	rawGetHop0 = getHop0 + "\r\nHost: raw.test\r\nX-Probe: 1\r\n\r\n"
+)
+
+// rawHop is what a test server saw of one request.
+type rawHop struct {
+	line string // method, request-target and protocol as sent
+	host string
+	body string
+}
+
+// redirect is a test server's answer: a status code and a Location.
+type redirect struct {
+	code     int
+	location string
+}
+
+// rawRedirectServer answers a path in redirects with its redirect and any
+// other path with a 200, and records every request it receives. "{addr}" and
+// "{port}" in a Location stand for the server's own address and port.
+func rawRedirectServer(t *testing.T, redirects map[string]redirect) (*httptest.Server, func() []rawHop) {
+	t.Helper()
+
+	var (
+		lock sync.Mutex
+		hops []rawHop
+	)
+
+	var server *httptest.Server
+
+	server = httptest.NewServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+
+		lock.Lock()
+
+		hops = append(hops, rawHop{
+			line: req.Method + " " + req.RequestURI + " " + req.Proto,
+			host: req.Host,
+			body: string(body),
+		})
+		lock.Unlock()
+
+		answer, ok := redirects[req.URL.Path]
+		if !ok {
+			_, _ = io.WriteString(resp, "landed")
+
+			return
+		}
+
+		addr := server.Listener.Addr().String()
+		_, port, _ := net.SplitHostPort(addr)
+
+		resp.Header().Set("Location", strings.NewReplacer("{addr}", addr, "{port}", port).Replace(answer.location))
+		resp.Header().Set("Content-Length", "8")
+		resp.WriteHeader(answer.code)
+		_, _ = io.WriteString(resp, "redirect")
+	}))
+	t.Cleanup(server.Close)
+
+	return server, func() []rawHop {
+		lock.Lock()
+		defer lock.Unlock()
+
+		return slices.Clone(hops)
+	}
+}
+
+// rawOptions returns the default options with the redirect settings of a test.
+func rawOptions(follow, followHost bool, maxRedirects int) Options {
+	options := *DefaultOptions
+	options.Timeout = 5 * time.Second
+	options.FollowRedirects = follow
+	options.FollowHostRedirects = followHost
+	options.MaxRedirects = maxRedirects
+
+	return options
+}
+
+// doRaw sends raw as CustomRawBytes to server and returns the final status
+// and body.
+func doRaw(t *testing.T, server *httptest.Server, raw string, options Options) (int, string) {
+	t.Helper()
+
+	options.CustomRawBytes = []byte(raw)
+
+	client := &Client{dialer: new(dialer), Options: &options}
+
+	resp, err := client.DoRawWithOptions("GET", server.URL, "", nil, nil, &options)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return resp.StatusCode, string(body)
+}
+
+func hopLines(hops []rawHop) []string {
+	out := make([]string, len(hops))
+	for i, hop := range hops {
+		out[i] = hop.line
+	}
+
+	return out
+}
+
+// Each hop of a CustomRawBytes request must ask for the target the server
+// named, not repeat the first request line.
+func TestCustomRawBytesFollowsRedirects(t *testing.T) {
+	t.Parallel()
+
+	chain := map[string]redirect{
+		hop0:    {http.StatusFound, "/hop1?x=1#frag"},
+		"/hop1": {http.StatusFound, "/hop2"},
+		"/hop2": {http.StatusFound, "/hop3"},
+		"/hop3": {http.StatusFound, "/hop4"},
+	}
+
+	first2 := []string{getHop0, "GET /hop1?x=1 HTTP/1.1"}
+	all := []string{getHop0, "GET /hop1?x=1 HTTP/1.1", "GET /hop2 HTTP/1.1", "GET /hop3 HTTP/1.1", "GET /hop4 HTTP/1.1"}
+
+	tests := []struct {
+		name       string
+		options    Options
+		wantStatus int
+		wantLines  []string
+	}{
+		{"stops at the cap", rawOptions(true, false, 1), http.StatusFound, first2},
+		{"follows to the end of the chain", rawOptions(true, false, 10), http.StatusOK, all},
+		{"FollowHostRedirects alone", rawOptions(false, true, 1), http.StatusFound, first2},
+		{"no redirects", rawOptions(true, false, 0), http.StatusFound, []string{getHop0}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			server, seen := rawRedirectServer(t, chain)
+
+			status, _ := doRaw(t, server, rawGetHop0, test.options)
+
+			got := hopLines(seen())
+			if status != test.wantStatus || !slices.Equal(got, test.wantLines) {
+				t.Errorf("status = %d, requests = %q; want %d, %q", status, got, test.wantStatus, test.wantLines)
+			}
+
+			// Only the request-target changes between hops.
+			for _, hop := range seen() {
+				if hop.host != "raw.test" {
+					t.Errorf("Host = %q, want the caller's raw.test", hop.host)
+				}
+			}
+		})
+	}
+}
+
+// A relative Location is resolved against the request-target that was sent,
+// not against the URL that was dialed, which has no path.
+func TestCustomRawBytesResolvesAgainstSentTarget(t *testing.T) {
+	t.Parallel()
+
+	server, seen := rawRedirectServer(t, map[string]redirect{"/dir/hop0": {http.StatusFound, "next"}})
+
+	status, _ := doRaw(t, server, "GET /dir/hop0 HTTP/1.1\r\nHost: raw.test\r\n\r\n", rawOptions(true, false, 5))
+
+	want := []string{"GET /dir/hop0 HTTP/1.1", "GET /dir/next HTTP/1.1"}
+	if got := hopLines(seen()); status != http.StatusOK || !slices.Equal(got, want) {
+		t.Errorf("status = %d, requests = %q; want %d, %q", status, got, http.StatusOK, want)
+	}
+}
+
+// Following a redirect must not change the caller's options.
+func TestCustomRawBytesLeavesCallerOptionsAlone(t *testing.T) {
+	t.Parallel()
+
+	server, seen := rawRedirectServer(t, map[string]redirect{hop0: {http.StatusFound, nextPath}})
+
+	raw := []byte(rawGetHop0)
+	options := rawOptions(true, false, 5)
+	options.CustomRawBytes = raw
+
+	client := &Client{dialer: new(dialer), Options: &options}
+
+	resp, err := client.DoRawWithOptions("GET", server.URL, "", nil, nil, &options)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := hopLines(seen()); len(got) != 2 {
+		t.Fatalf("requests = %q, want the redirect to be followed", got)
+	}
+
+	if string(options.CustomRawBytes) != rawGetHop0 || string(raw) != rawGetHop0 {
+		t.Errorf("CustomRawBytes = %q, want the original bytes", options.CustomRawBytes)
+	}
+}
+
+// A body travels with the request, so only 307 and 308 may resend it.
+func TestCustomRawBytesRedirectMethods(t *testing.T) {
+	t.Parallel()
+
+	post := postHop0 + "\r\nHost: raw.test\r\nContent-Length: 4\r\n\r\ndata"
+	head := "HEAD /hop0 HTTP/1.1\r\nHost: raw.test\r\n\r\n"
+
+	followed := func(line string) []string { return []string{line, strings.Replace(line, hop0, nextPath, 1)} }
+
+	tests := []struct {
+		name      string
+		raw       string
+		code      int
+		wantLines []string
+	}{
+		{"POST 307", post, http.StatusTemporaryRedirect, followed(postHop0)},
+		{"POST 308", post, http.StatusPermanentRedirect, followed(postHop0)},
+		{"POST 302", post, http.StatusFound, []string{postHop0}},
+		{"POST 303", post, http.StatusSeeOther, []string{postHop0}},
+		{"HEAD 301", head, http.StatusMovedPermanently, followed("HEAD /hop0 HTTP/1.1")},
+		{"GET 303", rawGetHop0, http.StatusSeeOther, followed(getHop0)},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			server, seen := rawRedirectServer(t, map[string]redirect{hop0: {test.code, nextPath}})
+
+			doRaw(t, server, test.raw, rawOptions(true, false, 5))
+
+			hops := seen()
+			if got := hopLines(hops); !slices.Equal(got, test.wantLines) {
+				t.Fatalf("requests = %q, want %q", got, test.wantLines)
+			}
+
+			if len(hops) > 1 && hops[1].body != hops[0].body {
+				t.Errorf("resent body = %q, want %q", hops[1].body, hops[0].body)
+			}
+		})
+	}
+}
+
+// A redirect that leaves the origin must not receive the caller's bytes: the
+// 3xx comes back instead, with its body readable.
+func TestCustomRawBytesRedirectLeavingOrigin(t *testing.T) {
+	t.Parallel()
+
+	other, otherSeen := rawRedirectServer(t, nil)
+
+	for name, location := range map[string]string{
+		"other host name": "http://localhost:{port}/landing",
+		"other scheme":    "https://{addr}/landing",
+		"other port":      other.URL + "/landing",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			server, seen := rawRedirectServer(t, map[string]redirect{hop0: {http.StatusFound, location}})
+
+			status, body := doRaw(t, server, rawGetHop0, rawOptions(true, false, 5))
+
+			if got := hopLines(seen()); status != http.StatusFound || !slices.Equal(got, []string{getHop0}) {
+				t.Errorf("status = %d, requests = %q; want %d, [%s]", status, got, http.StatusFound, getHop0)
+			}
+
+			if body != "redirect" {
+				t.Errorf("body = %q, want the unread redirect body", body)
+			}
+
+			if got := otherSeen(); len(got) != 0 {
+				t.Errorf("other server received %q, want nothing", hopLines(got))
+			}
+		})
+	}
+}
+
+// Refused cases return the 3xx without a further request.
+func TestCustomRawBytesRedirectRefused(t *testing.T) {
+	t.Parallel()
+
+	absolute := "GET http://raw.test/hop0 HTTP/1.1\r\nHost: raw.test\r\n\r\n"
+
+	tests := []struct{ name, raw, location string }{
+		{"absolute-form target", absolute, nextPath},
+		{"invalid Location", rawGetHop0, "%zz"},
+		{"space in the new target", rawGetHop0, "/next?q=a b"},
+		{"empty Location", rawGetHop0, ""},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			server, seen := rawRedirectServer(t, map[string]redirect{hop0: {http.StatusFound, test.location}})
+
+			status, body := doRaw(t, server, test.raw, rawOptions(true, false, 5))
+
+			if got := seen(); status != http.StatusFound || len(got) != 1 {
+				t.Errorf("status = %d, requests = %q; want %d and only the first request", status, hopLines(got), http.StatusFound)
+			}
+
+			if body != "redirect" {
+				t.Errorf("body = %q, want the unread redirect body", body)
+			}
+		})
+	}
+}
+
+const rawTail = "\r\nHost: h\r\nX-A: 1\r\n\r\n"
+
+type rawCase struct {
+	name     string
+	raw      string
+	location string
+	code     int
+	want     string // empty: not followed
+}
+
+func checkRedirectRawBytes(t *testing.T, tests []rawCase) {
+	t.Helper()
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := []byte(test.raw)
+
+			got, ok := redirectRawBytes(raw, test.location, test.code)
+			if ok != (test.want != "") || string(got) != test.want {
+				t.Errorf("redirectRawBytes() = %q, %v; want %q", got, ok, test.want)
+			}
+
+			if string(raw) != test.raw {
+				t.Errorf("caller's bytes changed to %q", raw)
+			}
+		})
+	}
+}
+
+// The new request differs from the old one in the request-target only.
+func TestRedirectRawBytesFollowed(t *testing.T) {
+	t.Parallel()
+
+	const (
+		reqA  = "GET /a HTTP/1.1" + rawTail
+		hdrs  = "\r\nhOsT: h\r\nx-b: 2\r\nX-A: 1\r\n\r\n"
+		post  = "POST /a HTTP/1.1\r\nContent-Length: 6\r\n\r\n/a /a "
+		found = http.StatusFound
+	)
+
+	checkRedirectRawBytes(t, []rawCase{
+		{"absolute path", reqA, "/b", found, "GET /b HTTP/1.1" + rawTail},
+		{"relative path", "GET /dir/a HTTP/1.1" + rawTail, "b.html", found, "GET /dir/b.html HTTP/1.1" + rawTail},
+		{"dot segments", "GET /dir/sub/a HTTP/1.1" + rawTail, "../b?z", found, "GET /dir/b?z HTTP/1.1" + rawTail},
+		{"query only", "GET /dir/a?y=1 HTTP/1.1" + rawTail, "?z=2", found, "GET /dir/a?z=2 HTTP/1.1" + rawTail},
+		{"fragment dropped", reqA, "/b?x=1#frag", found, "GET /b?x=1 HTTP/1.1" + rawTail},
+		{"absolute URL", reqA, "http://h/b?x", found, "GET /b?x HTTP/1.1" + rawTail},
+		{"scheme-relative URL", reqA, "//h/b", found, "GET /b HTTP/1.1" + rawTail},
+		{"query as written", reqA, "/b?q=%41&r=a+b", found, "GET /b?q=%41&r=a+b HTTP/1.1" + rawTail},
+		{"escapes stay encoded", reqA, "/x%0d%0ay", found, "GET /x%0d%0ay HTTP/1.1" + rawTail},
+		{"space is escaped", reqA, "/b c", found, "GET /b%20c HTTP/1.1" + rawTail},
+		{"bare LF", "GET /a HTTP/1.1\nHost: h\n\n", "/b", found, "GET /b HTTP/1.1\nHost: h\n\n"},
+		{"HTTP/1.0", "GET /a HTTP/1.0" + rawTail, "/b", found, "GET /b HTTP/1.0" + rawTail},
+		{"spacing after target", "GET /a  HTTP/1.1" + rawTail, "/b", found, "GET /b  HTTP/1.1" + rawTail},
+		{"header case and order", "GET /a HTTP/1.1" + hdrs, "/b", found, "GET /b HTTP/1.1" + hdrs},
+		{"first request only", reqA + reqA, "/b", found, "GET /b HTTP/1.1" + rawTail + reqA},
+		{"body untouched", post, "/b", http.StatusTemporaryRedirect, "POST /b" + post[len("POST /a"):]},
+		{"HEAD 301", "HEAD /a HTTP/1.1" + rawTail, "/b", http.StatusMovedPermanently, "HEAD /b HTTP/1.1" + rawTail},
+		{"GET 303", reqA, "/b", http.StatusSeeOther, "GET /b HTTP/1.1" + rawTail},
+		{"GET 308", reqA, "/b", http.StatusPermanentRedirect, "GET /b HTTP/1.1" + rawTail},
+		{"POST 307", "POST /a HTTP/1.1" + rawTail, "/b", http.StatusTemporaryRedirect, "POST /b HTTP/1.1" + rawTail},
+		{"PUT 308", "PUT /a HTTP/1.1" + rawTail, "/b", http.StatusPermanentRedirect, "PUT /b HTTP/1.1" + rawTail},
+	})
+}
+
+// Each of these cannot be followed by editing the request-target alone.
+func TestRedirectRawBytesRefused(t *testing.T) {
+	t.Parallel()
+
+	const (
+		reqA  = "GET /a HTTP/1.1" + rawTail
+		found = http.StatusFound
+	)
+
+	checkRedirectRawBytes(t, []rawCase{
+		{"POST 301", "POST /a HTTP/1.1" + rawTail, "/b", http.StatusMovedPermanently, ""},
+		{"POST 302", "POST /a HTTP/1.1" + rawTail, "/b", found, ""},
+		{"POST 303", "POST /a HTTP/1.1" + rawTail, "/b", http.StatusSeeOther, ""},
+		{"lowercase get", "get /a HTTP/1.1" + rawTail, "/b", found, ""},
+		{"absolute-form target", "GET http://h/a HTTP/1.1" + rawTail, "/b", found, ""},
+		{"asterisk target", "OPTIONS * HTTP/1.1" + rawTail, "/b", http.StatusTemporaryRedirect, ""},
+		{"authority-form target", "CONNECT h:443 HTTP/1.1" + rawTail, "/b", http.StatusTemporaryRedirect, ""},
+		{"target without slash", "GET a HTTP/1.1" + rawTail, "/b", found, ""},
+		{"no space", "GET", "/b", found, ""},
+		{"empty", "", "/b", found, ""},
+		{"two spaces before target", "GET  /a HTTP/1.1" + rawTail, "/b", found, ""},
+		{"tab before target", "GET\t/a HTTP/1.1" + rawTail, "/b", found, ""},
+		{"missing version", "GET /a" + rawTail, "/b", found, ""},
+		{"missing version, bare LF", "GET /a\nHost: h\n\n", "/b", found, ""},
+		{"invalid escape in target", "GET /a%zz HTTP/1.1" + rawTail, "/b", found, ""},
+		{"Location rejected by net/url", reqA, "%zz", found, ""},
+		{"opaque Location", reqA, "http:x", found, ""},
+		{"mailto Location", reqA, "mailto:a@b", found, ""},
+		{"control character in Location", reqA, "/b\r\nX: 1", found, ""},
+		{"space in the query", reqA, "/b?q=a b", found, ""},
+		{"non-ASCII in the query", reqA, "/b?q=é", found, ""},
+		{"DEL in the query", reqA, "/b?q=\x7f", found, ""},
+	})
+}
