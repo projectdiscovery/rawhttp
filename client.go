@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	nurl "net/url"
 	"slices"
@@ -203,9 +204,12 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 			}
 		}
 
-		// Raw bytes were written for this origin, so they never leave it.
+		// Raw bytes were written for this origin, so they never leave it,
+		// except a scheme change on the same host keeps them valid.
 		if (options.FollowHostRedirects || len(options.CustomRawBytes) > 0) && !dialsTo(loc, protocol, host) {
-			return r, nil
+			if len(options.CustomRawBytes) == 0 || !sameHostScheme(loc, protocol, host) {
+				return r, nil
+			}
 		}
 
 		next, followable := hopOptions(options, locationHeader, resp.Status.Code)
@@ -255,6 +259,29 @@ func dialsTo(rawURL, protocol, addr string) bool {
 	return p == protocol && a == addr
 }
 
+// sameHostScheme reports whether rawURL keeps the host of addr and changes
+// the scheme. The Host header stays valid across such a hop.
+func sameHostScheme(rawURL, protocol, addr string) bool {
+	u, err := urlutil.ParseURL(rawURL, true)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == protocol || (scheme != "http" && scheme != "https") {
+		return false
+	}
+	_, a := dialTarget(rawURL, u.Host)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	nextHost, _, err := net.SplitHostPort(a)
+	if err != nil {
+		return false
+	}
+	return host == nextHost
+}
+
 // hopOptions returns the options for the request that follows a redirect.
 // With CustomRawBytes, the hop changes only the request-target: Host, headers
 // and body are the caller's to write. It reports false when the redirect
@@ -302,9 +329,10 @@ func redirectRawBytes(raw []byte, location string, code int) ([]byte, bool) {
 // the first request line of raw. It reports false for any other form, for a
 // line that is not "method SP target SP ...", and for a method that must not
 // be resent after a redirect with the given status code. GET and HEAD follow
-// on every code. Other methods follow only a 307 or 308, which keep the
-// method and body; a 301, 302 or 303 would need the method changed to GET and
-// the body dropped, which a raw hop cannot do.
+// on every code. PUT, DELETE and PATCH keep their method and body on 301 and
+// 302, as do every method on 307 and 308. POST on 301 and 302 may need to
+// become GET, and 303 changes any method to GET and drops the body, so those
+// are refused.
 func rawRequestTarget(raw []byte, code int) ([]byte, []byte, bool) {
 	line, _, _ := bytes.Cut(raw, []byte("\n"))
 
@@ -318,9 +346,14 @@ func rawRequestTarget(raw []byte, code int) ([]byte, []byte, bool) {
 		return nil, nil, false
 	}
 
-	keepsMethod := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
-	if m := string(method); !keepsMethod && m != http.MethodGet && m != http.MethodHead {
-		return nil, nil, false
+	m := string(method)
+	if m != http.MethodGet && m != http.MethodHead {
+		keepsMethod := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
+		keepsNonPost := code == http.StatusMovedPermanently || code == http.StatusFound
+		standard := m == http.MethodPut || m == http.MethodDelete || m == http.MethodPatch
+		if !keepsMethod && !(keepsNonPost && standard) {
+			return nil, nil, false
+		}
 	}
 
 	return method, target, true

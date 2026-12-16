@@ -229,11 +229,15 @@ func TestCustomRawBytesLeavesCallerOptionsAlone(t *testing.T) {
 	}
 }
 
-// A body travels with the request, so only 307 and 308 may resend it.
+// A body travels with the request, so only methods the status keeps may
+// resend it.
 func TestCustomRawBytesRedirectMethods(t *testing.T) {
 	t.Parallel()
 
 	post := postHop0 + "\r\nHost: raw.test\r\nContent-Length: 4\r\n\r\ndata"
+	put := "PUT /hop0 HTTP/1.1\r\nHost: raw.test\r\nContent-Length: 4\r\n\r\ndata"
+	del := "DELETE /hop0 HTTP/1.1\r\nHost: raw.test\r\n\r\n"
+	patch := "PATCH /hop0 HTTP/1.1\r\nHost: raw.test\r\n\r\n"
 	head := "HEAD /hop0 HTTP/1.1\r\nHost: raw.test\r\n\r\n"
 
 	followed := func(line string) []string { return []string{line, strings.Replace(line, hop0, nextPath, 1)} }
@@ -248,6 +252,10 @@ func TestCustomRawBytesRedirectMethods(t *testing.T) {
 		{"POST 308", post, http.StatusPermanentRedirect, followed(postHop0)},
 		{"POST 302", post, http.StatusFound, []string{postHop0}},
 		{"POST 303", post, http.StatusSeeOther, []string{postHop0}},
+		{"PUT 301", put, http.StatusMovedPermanently, followed("PUT /hop0 HTTP/1.1")},
+		{"DELETE 302", del, http.StatusFound, followed("DELETE /hop0 HTTP/1.1")},
+		{"PATCH 301", patch, http.StatusMovedPermanently, followed("PATCH /hop0 HTTP/1.1")},
+		{"PUT 303", put, http.StatusSeeOther, []string{"PUT /hop0 HTTP/1.1"}},
 		{"HEAD 301", head, http.StatusMovedPermanently, followed("HEAD /hop0 HTTP/1.1")},
 		{"GET 303", rawGetHop0, http.StatusSeeOther, followed(getHop0)},
 	}
@@ -280,9 +288,9 @@ func TestCustomRawBytesRedirectLeavingOrigin(t *testing.T) {
 	other, otherSeen := rawRedirectServer(t, nil)
 
 	for name, location := range map[string]string{
-		"other host name": "http://localhost:{port}/landing",
-		"other scheme":    "https://{addr}/landing",
-		"other port":      other.URL + "/landing",
+		"other host name":       "http://localhost:{port}/landing",
+		"other host and scheme": "https://localhost:{port}/landing",
+		"other port":            other.URL + "/landing",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -301,6 +309,69 @@ func TestCustomRawBytesRedirectLeavingOrigin(t *testing.T) {
 
 			if got := otherSeen(); len(got) != 0 {
 				t.Errorf("other server received %q, want nothing", hopLines(got))
+			}
+		})
+	}
+}
+
+// A redirect that changes only the scheme on the same host keeps the raw
+// Host header valid, so it is followed over the new scheme.
+func TestCustomRawBytesFollowsSameHostSchemeChange(t *testing.T) {
+	t.Parallel()
+
+	var (
+		lock       sync.Mutex
+		line, host string
+	)
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+		lock.Lock()
+		line = req.Method + " " + req.RequestURI + " " + req.Proto
+		host = req.Host
+		lock.Unlock()
+		_, _ = io.WriteString(resp, "landed")
+	}))
+	t.Cleanup(tlsServer.Close)
+
+	server, seen := rawRedirectServer(t, map[string]redirect{
+		hop0: {http.StatusFound, tlsServer.URL + nextPath},
+	})
+
+	status, body := doRaw(t, server, rawGetHop0, rawOptions(true, false, 5))
+
+	if got := hopLines(seen()); status != http.StatusOK || body != "landed" || !slices.Equal(got, []string{getHop0}) {
+		t.Errorf("status = %d, body = %q, requests = %q; want %d, %q, [%s]", status, body, got, http.StatusOK, "landed", getHop0)
+	}
+
+	lock.Lock()
+	defer lock.Unlock()
+	if line != "GET "+nextPath+" HTTP/1.1" || host != "raw.test" {
+		t.Errorf("tls request = %q host = %q; want %q host raw.test", line, host, "GET "+nextPath+" HTTP/1.1")
+	}
+}
+
+func TestSameHostScheme(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, rawURL, protocol, addr string
+		want                         bool
+	}{
+		{"http to https", "https://example.com/a", "http", "example.com:80", true},
+		{"https to http", "http://example.com/a", "https", "example.com:443", true},
+		{"different port allowed on scheme change", "https://example.com:8443/a", "http", "example.com:80", true},
+		{"same scheme", "http://example.com/a", "http", "example.com:80", false},
+		{"other host", "https://other.com/a", "http", "example.com:80", false},
+		{"subdomain", "https://www.example.com/a", "http", "example.com:80", false},
+		{"other scheme", "ftp://example.com/a", "http", "example.com:80", false},
+		{"invalid URL", "%zz", "http", "example.com:80", false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := sameHostScheme(test.rawURL, test.protocol, test.addr); got != test.want {
+				t.Errorf("sameHostScheme(%q, %q, %q) = %v, want %v", test.rawURL, test.protocol, test.addr, got, test.want)
 			}
 		})
 	}
@@ -401,6 +472,9 @@ func TestRedirectRawBytesFollowed(t *testing.T) {
 		{"GET 303", reqA, "/b", http.StatusSeeOther, "GET /b HTTP/1.1" + rawTail},
 		{"GET 308", reqA, "/b", http.StatusPermanentRedirect, "GET /b HTTP/1.1" + rawTail},
 		{"POST 307", "POST /a HTTP/1.1" + rawTail, "/b", http.StatusTemporaryRedirect, "POST /b HTTP/1.1" + rawTail},
+		{"PUT 301", "PUT /a HTTP/1.1" + rawTail, "/b", http.StatusMovedPermanently, "PUT /b HTTP/1.1" + rawTail},
+		{"DELETE 302", "DELETE /a HTTP/1.1" + rawTail, "/b", found, "DELETE /b HTTP/1.1" + rawTail},
+		{"PATCH 301", "PATCH /a HTTP/1.1" + rawTail, "/b", http.StatusMovedPermanently, "PATCH /b HTTP/1.1" + rawTail},
 		{"PUT 308", "PUT /a HTTP/1.1" + rawTail, "/b", http.StatusPermanentRedirect, "PUT /b HTTP/1.1" + rawTail},
 	})
 }
@@ -418,6 +492,7 @@ func TestRedirectRawBytesRefused(t *testing.T) {
 		{"POST 301", "POST /a HTTP/1.1" + rawTail, "/b", http.StatusMovedPermanently, ""},
 		{"POST 302", "POST /a HTTP/1.1" + rawTail, "/b", found, ""},
 		{"POST 303", "POST /a HTTP/1.1" + rawTail, "/b", http.StatusSeeOther, ""},
+		{"PUT 303", "PUT /a HTTP/1.1" + rawTail, "/b", http.StatusSeeOther, ""},
 		{"lowercase get", "get /a HTTP/1.1" + rawTail, "/b", found, ""},
 		{"absolute-form target", "GET http://h/a HTTP/1.1" + rawTail, "/b", found, ""},
 		{"asterisk target", "OPTIONS * HTTP/1.1" + rawTail, "/b", http.StatusTemporaryRedirect, ""},
