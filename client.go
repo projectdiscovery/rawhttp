@@ -1,10 +1,12 @@
 package rawhttp
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	nurl "net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -128,7 +130,7 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 	if headers == nil {
 		headers = make(map[string][]string)
 	}
-	u, err := urlutil.ParseURL(url, true)
+	u, err := parseURL(url)
 	if err != nil {
 		return nil, err
 	}
@@ -185,13 +187,19 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 
 	follow := redirectstatus.FollowRedirects || options.FollowHostRedirects
 	if resp.Status.IsRedirect() && follow && redirectstatus.Current < redirectstatus.MaxRedirects {
-		loc := headerValue(r.Header, "Location")
+		locationHeader := headerValue(r.Header, "Location")
+
+		loc := locationHeader
 		switch {
 		case strings.HasPrefix(loc, "//"):
 			// scheme-relative reference: keep host and port, inherit the scheme
 			loc = protocol + ":" + loc
 		case strings.HasPrefix(loc, "/"):
-			loc = fmt.Sprintf("%s://%s%s", protocol, host, loc)
+			authority := u.Host
+			if authority == "" {
+				authority = host
+			}
+			loc = fmt.Sprintf("%s://%s%s", protocol, authority, loc)
 		case loc != "":
 			// relative reference: resolve it against the request URL
 			if ref, err := nurl.Parse(loc); err == nil && !ref.IsAbs() {
@@ -199,16 +207,27 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 			}
 		}
 
-		if options.FollowHostRedirects && !dialsTo(loc, protocol, host) {
+		// Raw bytes were written for this origin, so they never leave it,
+		// except a scheme change on the same host and port keeps them valid.
+		if (options.FollowHostRedirects || len(options.CustomRawBytes) > 0) && !dialsTo(loc, protocol, host) {
+			if len(options.CustomRawBytes) == 0 || !sameHostScheme(loc, url, protocol) {
+				return r, nil
+			}
+		}
+
+		next, followable := hopOptions(options, locationHeader, resp.Status.Code)
+		if !followable {
 			return r, nil
 		}
+
 		// consume the response body
 		_, err := io.Copy(io.Discard, r.Body)
 		if err := firstErr(err, r.Body.Close()); err != nil {
 			return nil, err
 		}
 		redirectstatus.Current++
-		return c.do(method, loc, uripath, headers, body, redirectstatus, options)
+
+		return c.do(method, loc, uripath, headers, body, redirectstatus, next)
 	}
 
 	return r, err
@@ -222,18 +241,33 @@ func dialTarget(rawURL, host string) (string, string) {
 		protocol, port = "https", ":443"
 	}
 
-	if strings.Contains(host, ":") {
+	if strings.Contains(host, ":") && (!strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]")) {
 		return protocol, host
 	}
 
 	return protocol, host + port
 }
 
+// parseURL parses rawURL, retrying as an absolute URL when an http(s) URL
+// has a single-label host that urlutil treats as relative.
+func parseURL(rawURL string) (*urlutil.URL, error) {
+	u, err := urlutil.ParseURL(rawURL, true)
+	if err != nil {
+		return nil, err
+	}
+	if u.Host == "" && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) {
+		if absolute, absErr := urlutil.ParseAbsoluteURL(rawURL, true); absErr == nil {
+			u = absolute
+		}
+	}
+	return u, nil
+}
+
 // dialsTo reports whether a request to rawURL connects to addr over protocol.
 // The address must match exactly: case folding would also equate distinct
 // hostnames, such as "ſecret.com" and "secret.com".
 func dialsTo(rawURL, protocol, addr string) bool {
-	u, err := urlutil.ParseURL(rawURL, true)
+	u, err := parseURL(rawURL)
 	if err != nil {
 		return false
 	}
@@ -241,6 +275,146 @@ func dialsTo(rawURL, protocol, addr string) bool {
 	p, a := dialTarget(rawURL, u.Host)
 
 	return p == protocol && a == addr
+}
+
+// sameHostScheme reports whether rawURL keeps the host and port of requestURL
+// and changes only the scheme. A URL without a port matches another URL
+// without a port, or one that names the portless URL's scheme default, so a
+// root-relative hop does not reject a scheme change that names the dialed port.
+func sameHostScheme(rawURL, requestURL, protocol string) bool {
+	next, err := parseURL(rawURL)
+	if err != nil || next.Host == "" {
+		return false
+	}
+	current, err := parseURL(requestURL)
+	if err != nil || current.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(next.Scheme)
+	if scheme == protocol || (scheme != "http" && scheme != "https") {
+		return false
+	}
+	if current.Hostname() != next.Hostname() {
+		return false
+	}
+	if current.Port() == next.Port() {
+		return true
+	}
+	if current.Port() == "" {
+		defaultPort := "80"
+		if protocol == "https" {
+			defaultPort = "443"
+		}
+		return next.Port() == defaultPort
+	}
+	if next.Port() != "" {
+		return false
+	}
+	defaultPort := "80"
+	if scheme == "https" {
+		defaultPort = "443"
+	}
+	return current.Port() == defaultPort
+}
+
+// hopOptions returns the options for the request that follows a redirect.
+// With CustomRawBytes, the hop changes only the request-target: Host, headers
+// and body are the caller's to write. It reports false when the redirect
+// cannot be followed that way. locationHeader is the Location as the server
+// sent it; it is resolved against the request-target that was sent, not
+// against the dialed URL.
+func hopOptions(options *Options, locationHeader string, code int) (*Options, bool) {
+	if len(options.CustomRawBytes) == 0 {
+		return options, true
+	}
+
+	raw, followable := redirectRawBytes(options.CustomRawBytes, locationHeader, code)
+	if !followable {
+		return nil, false
+	}
+
+	hop := *options
+	hop.CustomRawBytes = raw
+
+	return &hop, true
+}
+
+// redirectRawBytes returns raw with the request-target of its first request
+// line replaced by location, resolved against the target that was sent. It
+// reports false when changing the request-target alone cannot build the next
+// request, so the caller returns the redirect instead of following it. raw is
+// not modified.
+func redirectRawBytes(raw []byte, location string, code int) ([]byte, bool) {
+	method, target, followable := rawRequestTarget(raw, code)
+	if !followable {
+		return nil, false
+	}
+
+	next, resolved := resolveRawTarget(string(target), location)
+	if !resolved {
+		return nil, false
+	}
+
+	start := len(method) + 1
+
+	return slices.Concat(raw[:start], []byte(next), raw[start+len(target):]), true
+}
+
+// rawRequestTarget returns the method and the origin-form request-target of
+// the first request line of raw. It reports false for any other form, for a
+// line that is not "method SP target SP ...", and for a method that must not
+// be resent after a redirect with the given status code. GET and HEAD follow
+// on every code. PUT, DELETE and PATCH keep their method and body on 301 and
+// 302, as do every method on 307 and 308. POST on 301 and 302 may need to
+// become GET, and 303 changes any method to GET and drops the body, so those
+// are refused.
+func rawRequestTarget(raw []byte, code int) ([]byte, []byte, bool) {
+	line, _, _ := bytes.Cut(raw, []byte("\n"))
+
+	method, rest, found := bytes.Cut(line, []byte(" "))
+	if !found {
+		return nil, nil, false
+	}
+
+	target, _, found := bytes.Cut(rest, []byte(" "))
+	if !found || !bytes.HasPrefix(target, []byte("/")) {
+		return nil, nil, false
+	}
+
+	m := string(method)
+	if m != http.MethodGet && m != http.MethodHead {
+		keepsMethod := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
+		keepsNonPost := code == http.StatusMovedPermanently || code == http.StatusFound
+		standard := m == http.MethodPut || m == http.MethodDelete || m == http.MethodPatch
+		if !keepsMethod && (!keepsNonPost || !standard) {
+			return nil, nil, false
+		}
+	}
+
+	return method, target, true
+}
+
+// resolveRawTarget resolves location against target and returns the result
+// as an origin-form request-target. The result is written into a request
+// line, so it must hold only visible ASCII. Anything net/url cannot
+// represent that way is refused.
+func resolveRawTarget(target, location string) (string, bool) {
+	base, err := nurl.ParseRequestURI(target)
+	if err != nil {
+		return "", false
+	}
+
+	ref, err := nurl.Parse(location)
+	if err != nil {
+		return "", false
+	}
+
+	next := base.ResolveReference(ref).RequestURI()
+	if !strings.HasPrefix(next, "/") || strings.ContainsFunc(next, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
+		return "", false
+	}
+
+	return next, true
 }
 
 // RedirectStatus is the current redirect status for the request

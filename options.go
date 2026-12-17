@@ -22,11 +22,23 @@ type Options struct {
 	AutomaticContentLength bool
 	CustomHeaders          client.Headers
 	ForceReadAllBody       bool // ignores content length and reads all body
-	CustomRawBytes         []byte
-	Proxy                  string
-	ProxyDialTimeout       time.Duration
-	SNI                    string
-	FastDialer             *fastdialer.Dialer
+	// CustomRawBytes is sent as the request instead of one built from the
+	// other fields. A redirect is followed by replacing only the
+	// request-target of its first request line, so the Host header, other
+	// headers and body are resent as written. The redirect is returned
+	// instead when the host changes, when the port in the URL changes (a
+	// URL without a port may redirect to another URL without a port, or one
+	// naming its scheme's default port),
+	// when the first line is not "method SP target SP version" with an
+	// origin-form target (starting with "/"), when a method other than GET
+	// or HEAD is not kept by the status (only 307, 308, and 301 or 302 for
+	// PUT, DELETE and PATCH), or when the new target cannot be written as
+	// visible ASCII.
+	CustomRawBytes   []byte
+	Proxy            string
+	ProxyDialTimeout time.Duration
+	SNI              string
+	FastDialer       *fastdialer.Dialer
 }
 
 // DefaultOptions is the default configuration options for the client
