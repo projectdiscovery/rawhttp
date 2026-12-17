@@ -417,13 +417,15 @@ func TestCustomRawBytesFollowsSameHostSchemeDowngrade(t *testing.T) {
 
 			landing, landingSeen := rawRedirectServer(t, nil)
 
-			var tlsServer *httptest.Server
-			tlsServer = httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
-				resp.Header().Set("Location", "http"+strings.TrimPrefix(tlsServer.URL, "https")+nextPath)
+			tlsServer := httptest.NewUnstartedServer(nil)
+			location := "http://" + tlsServer.Listener.Addr().String() + nextPath
+			tlsServer.Config.Handler = http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+				resp.Header().Set("Location", location)
 				resp.Header().Set("Content-Length", "8")
 				resp.WriteHeader(http.StatusFound)
 				_, _ = io.WriteString(resp, "redirect")
-			}))
+			})
+			tlsServer.StartTLS()
 			t.Cleanup(tlsServer.Close)
 
 			tlsAddr := tlsServer.Listener.Addr().String()
@@ -501,6 +503,70 @@ func TestCustomRawBytesFollowsSameHostSchemeWithoutPort(t *testing.T) {
 	}
 }
 
+// A scheme change after a root-relative redirect between URLs without a port
+// is still followed for single-label hosts.
+func TestCustomRawBytesFollowsSameHostSchemeAfterRelativeRedirect(t *testing.T) {
+	t.Parallel()
+
+	var (
+		lock       sync.Mutex
+		line, host string
+	)
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+		lock.Lock()
+		line = req.Method + " " + req.RequestURI + " " + req.Proto
+		host = req.Host
+		lock.Unlock()
+		_, _ = io.WriteString(resp, "landed")
+	}))
+	t.Cleanup(tlsServer.Close)
+
+	server, seen := rawRedirectServer(t, map[string]redirect{
+		hop0:    {http.StatusFound, "/hop1"},
+		"/hop1": {http.StatusFound, "https://backend" + nextPath},
+	})
+	d := &remapDialer{
+		inner: new(dialer),
+		remap: map[string]string{
+			"http backend:80":   server.Listener.Addr().String(),
+			"https backend:443": tlsServer.Listener.Addr().String(),
+		},
+	}
+
+	status, body := doRawWithDialer(t, "http://backend/", rawGetHop0, rawOptions(true, false, 5), d)
+
+	want := []string{getHop0, "GET /hop1 HTTP/1.1"}
+	if got := hopLines(seen()); status != http.StatusOK || body != "landed" || !slices.Equal(got, want) {
+		t.Errorf("status = %d, body = %q, requests = %q; want %d, %q, %q", status, body, got, http.StatusOK, "landed", want)
+	}
+
+	lock.Lock()
+	defer lock.Unlock()
+	if line != "GET "+nextPath+" HTTP/1.1" || host != "raw.test" {
+		t.Errorf("tls request = %q host = %q; want %q host raw.test", line, host, "GET "+nextPath+" HTTP/1.1")
+	}
+}
+
+// A same-origin absolute Location is followed on a single-label host.
+func TestCustomRawBytesFollowsSingleLabelAbsoluteRedirect(t *testing.T) {
+	t.Parallel()
+
+	server, seen := rawRedirectServer(t, map[string]redirect{
+		hop0: {http.StatusFound, "http://backend" + nextPath},
+	})
+	d := &remapDialer{
+		inner: new(dialer),
+		remap: map[string]string{"http backend:80": server.Listener.Addr().String()},
+	}
+
+	status, body := doRawWithDialer(t, "http://backend/", rawGetHop0, rawOptions(true, false, 5), d)
+
+	want := []string{getHop0, "GET " + nextPath + " HTTP/1.1"}
+	if got := hopLines(seen()); status != http.StatusOK || body != "landed" || !slices.Equal(got, want) {
+		t.Errorf("status = %d, body = %q, requests = %q; want %d, %q, %q", status, body, got, http.StatusOK, "landed", want)
+	}
+}
+
 func TestSameHostScheme(t *testing.T) {
 	t.Parallel()
 
@@ -521,6 +587,10 @@ func TestSameHostScheme(t *testing.T) {
 		{"other scheme", "ftp://example.com/a", "http://example.com/", "http", false},
 		{"invalid URL", "%zz", "http://example.com/", "http", false},
 		{"single-label host", "https://backend/a", "http://backend/", "http", true},
+		{"unsafe escape in next URL", "https://example.com/100%", "http://example.com/", "http", true},
+		{"unsafe escape in request URL", "https://example.com/a", "http://example.com/100%", "http", true},
+		{"scheme-relative request URL", "https://example.com/a", "//example.com/", "http", true},
+		{"host without scheme", "https://example.com/a", "example.com/", "http", true},
 		{"portless IPv6", "https://[::1]/a", "http://[::1]/", "http", true},
 		{"IPv6 same explicit port", "https://[::1]:8443/a", "http://[::1]:8443/", "http", true},
 		{"IPv6 different explicit port", "https://[::1]:8443/a", "http://[::1]:80/", "http", false},
@@ -532,6 +602,34 @@ func TestSameHostScheme(t *testing.T) {
 
 			if got := sameHostScheme(test.rawURL, test.requestURL, test.protocol); got != test.want {
 				t.Errorf("sameHostScheme(%q, %q, %q) = %v, want %v", test.rawURL, test.requestURL, test.protocol, got, test.want)
+			}
+		})
+	}
+}
+
+func TestDialsToRedirectTargets(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, rawURL, protocol, addr string
+		want                         bool
+	}{
+		{"same origin", "http://example.com/next", "http", "example.com:80", true},
+		{"scheme change", "https://example.com/next", "http", "example.com:80", false},
+		{"single-label absolute", "http://backend/next", "http", "backend:80", true},
+		{"single-label with port", "http://backend:80/next", "http", "backend:80", true},
+		{"single-label scheme change", "https://backend/next", "https", "backend:443", true},
+		{"scheme-relative", "//example.com/next", "http", "example.com:80", true},
+		{"other host", "http://other.com/next", "http", "example.com:80", false},
+		{"invalid URL", "%zz", "http", "example.com:80", false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := dialsTo(test.rawURL, test.protocol, test.addr); got != test.want {
+				t.Errorf("dialsTo(%q, %q, %q) = %v, want %v", test.rawURL, test.protocol, test.addr, got, test.want)
 			}
 		})
 	}

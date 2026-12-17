@@ -130,15 +130,9 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 	if headers == nil {
 		headers = make(map[string][]string)
 	}
-	u, err := urlutil.ParseURL(url, true)
+	u, err := parseURL(url)
 	if err != nil {
 		return nil, err
-	}
-	lowerURL := strings.ToLower(url)
-	if u.Host == "" && (strings.HasPrefix(lowerURL, "http://") || strings.HasPrefix(lowerURL, "https://")) {
-		if absolute, absErr := urlutil.ParseAbsoluteURL(url, true); absErr == nil {
-			u = absolute
-		}
 	}
 
 	if options.AutomaticHostHeader {
@@ -201,7 +195,11 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 			// scheme-relative reference: keep host and port, inherit the scheme
 			loc = protocol + ":" + loc
 		case strings.HasPrefix(loc, "/"):
-			loc = fmt.Sprintf("%s://%s%s", protocol, host, loc)
+			authority := u.Host
+			if authority == "" {
+				authority = host
+			}
+			loc = fmt.Sprintf("%s://%s%s", protocol, authority, loc)
 		case loc != "":
 			// relative reference: resolve it against the request URL
 			if ref, err := nurl.Parse(loc); err == nil && !ref.IsAbs() {
@@ -250,11 +248,26 @@ func dialTarget(rawURL, host string) (string, string) {
 	return protocol, host + port
 }
 
+// parseURL parses rawURL, retrying as an absolute URL when an http(s) URL
+// has a single-label host that urlutil treats as relative.
+func parseURL(rawURL string) (*urlutil.URL, error) {
+	u, err := urlutil.ParseURL(rawURL, true)
+	if err != nil {
+		return nil, err
+	}
+	if u.Host == "" && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) {
+		if absolute, absErr := urlutil.ParseAbsoluteURL(rawURL, true); absErr == nil {
+			u = absolute
+		}
+	}
+	return u, nil
+}
+
 // dialsTo reports whether a request to rawURL connects to addr over protocol.
 // The address must match exactly: case folding would also equate distinct
 // hostnames, such as "ſecret.com" and "secret.com".
 func dialsTo(rawURL, protocol, addr string) bool {
-	u, err := urlutil.ParseURL(rawURL, true)
+	u, err := parseURL(rawURL)
 	if err != nil {
 		return false
 	}
@@ -268,16 +281,16 @@ func dialsTo(rawURL, protocol, addr string) bool {
 // and changes only the scheme. A URL without a port only matches another URL
 // without a port, so the Host header stays valid across such a hop.
 func sameHostScheme(rawURL, requestURL, protocol string) bool {
-	next, err := nurl.Parse(rawURL)
-	if err != nil || !next.IsAbs() || next.Host == "" {
+	next, err := parseURL(rawURL)
+	if err != nil || next.Host == "" {
 		return false
 	}
-	current, err := nurl.Parse(requestURL)
-	if err != nil || !current.IsAbs() || current.Host == "" {
+	current, err := parseURL(requestURL)
+	if err != nil || current.Host == "" {
 		return false
 	}
 	scheme := strings.ToLower(next.Scheme)
-	if strings.ToLower(current.Scheme) != protocol || scheme == protocol || (scheme != "http" && scheme != "https") {
+	if scheme == protocol || (scheme != "http" && scheme != "https") {
 		return false
 	}
 	if current.Hostname() != next.Hostname() {
