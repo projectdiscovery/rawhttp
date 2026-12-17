@@ -27,7 +27,8 @@ type Options struct {
 	// request-target of its first request line, so the Host header, other
 	// headers and body are resent as written. The redirect is returned
 	// instead when the host changes, when the port in the URL changes (a
-	// URL without a port may only redirect to another URL without a port),
+	// URL without a port may redirect to another URL without a port, or to
+	// the current scheme's default port),
 	// when the first line is not "method SP target SP version" with an
 	// origin-form target (starting with "/"), when a method other than GET
 	// or HEAD is not kept by the status (only 307, 308, and 301 or 302 for

@@ -278,8 +278,9 @@ func dialsTo(rawURL, protocol, addr string) bool {
 }
 
 // sameHostScheme reports whether rawURL keeps the host and port of requestURL
-// and changes only the scheme. A URL without a port only matches another URL
-// without a port, so the Host header stays valid across such a hop.
+// and changes only the scheme. A URL without a port matches another URL
+// without a port, or one that names the current scheme's default port, so a
+// root-relative hop does not reject a scheme change that names the dialed port.
 func sameHostScheme(rawURL, requestURL, protocol string) bool {
 	next, err := parseURL(rawURL)
 	if err != nil || next.Host == "" {
@@ -296,7 +297,14 @@ func sameHostScheme(rawURL, requestURL, protocol string) bool {
 	if current.Hostname() != next.Hostname() {
 		return false
 	}
-	return current.Port() == next.Port()
+	if current.Port() == next.Port() {
+		return true
+	}
+	defaultPort := "80"
+	if protocol == "https" {
+		defaultPort = "443"
+	}
+	return current.Port() == "" && next.Port() == defaultPort
 }
 
 // hopOptions returns the options for the request that follows a redirect.

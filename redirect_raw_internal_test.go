@@ -547,6 +547,50 @@ func TestCustomRawBytesFollowsSameHostSchemeAfterRelativeRedirect(t *testing.T) 
 	}
 }
 
+// A root-relative redirect keeps the effective default port, so a later
+// scheme change that names that port explicitly is still followed.
+func TestCustomRawBytesFollowsExplicitDefaultPortAfterRelativeRedirect(t *testing.T) {
+	t.Parallel()
+
+	var (
+		lock       sync.Mutex
+		line, host string
+	)
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+		lock.Lock()
+		line = req.Method + " " + req.RequestURI + " " + req.Proto
+		host = req.Host
+		lock.Unlock()
+		_, _ = io.WriteString(resp, "landed")
+	}))
+	t.Cleanup(tlsServer.Close)
+
+	server, seen := rawRedirectServer(t, map[string]redirect{
+		hop0:    {http.StatusFound, "/hop1"},
+		"/hop1": {http.StatusFound, "https://backend:80" + nextPath},
+	})
+	d := &remapDialer{
+		inner: new(dialer),
+		remap: map[string]string{
+			"http backend:80":  server.Listener.Addr().String(),
+			"https backend:80": tlsServer.Listener.Addr().String(),
+		},
+	}
+
+	status, body := doRawWithDialer(t, "http://backend/", rawGetHop0, rawOptions(true, false, 5), d)
+
+	want := []string{getHop0, "GET /hop1 HTTP/1.1"}
+	if got := hopLines(seen()); status != http.StatusOK || body != "landed" || !slices.Equal(got, want) {
+		t.Errorf("status = %d, body = %q, requests = %q; want %d, %q, %q", status, body, got, http.StatusOK, "landed", want)
+	}
+
+	lock.Lock()
+	defer lock.Unlock()
+	if line != "GET "+nextPath+" HTTP/1.1" || host != "raw.test" {
+		t.Errorf("tls request = %q host = %q; want %q host raw.test", line, host, "GET "+nextPath+" HTTP/1.1")
+	}
+}
+
 // A same-origin absolute Location is followed on a single-label host.
 func TestCustomRawBytesFollowsSingleLabelAbsoluteRedirect(t *testing.T) {
 	t.Parallel()
@@ -581,6 +625,9 @@ func TestSameHostScheme(t *testing.T) {
 		{"port moves to default", "https://example.com/a", "http://example.com:8080/", "http", false},
 		{"port leaves default", "https://example.com:8443/a", "http://example.com/", "http", false},
 		{"explicit default port moves to default", "https://example.com/a", "http://example.com:80/", "http", false},
+		{"default port named explicitly after relative hop", "https://example.com:80/next", "http://example.com/hop1", "http", true},
+		{"https default port named explicitly after relative hop", "http://example.com:443/next", "https://example.com/hop1", "https", true},
+		{"default port moves to explicit default", "https://example.com:443/next", "http://example.com/hop1", "http", false},
 		{"same scheme", "http://example.com/a", "http://example.com/", "http", false},
 		{"other host", "https://other.com/a", "http://example.com/", "http", false},
 		{"subdomain", "https://www.example.com/a", "http://example.com/", "http", false},
