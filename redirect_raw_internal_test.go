@@ -457,6 +457,7 @@ func TestCustomRawBytesFollowsSameHostSchemeWithoutPort(t *testing.T) {
 		name, requestURL, location, requestAddr, redirectAddr string
 	}{
 		{"single-label host", "http://backend/", "https://backend" + nextPath, "backend:80", "backend:443"},
+		{"explicit port for next scheme", "http://backend:443/", "https://backend" + nextPath, "backend:443", "backend:443"},
 		{"IPv6 literal", "http://[::1]/", "https://[::1]" + nextPath, "[::1]:80", "[::1]:443"},
 	}
 
@@ -628,6 +629,8 @@ func TestSameHostScheme(t *testing.T) {
 		{"default port named explicitly after relative hop", "https://example.com:80/next", "http://example.com/hop1", "http", true},
 		{"https default port named explicitly after relative hop", "http://example.com:443/next", "https://example.com/hop1", "https", true},
 		{"default port moves to explicit default", "https://example.com:443/next", "http://example.com/hop1", "http", false},
+		{"current port matches next scheme default", "https://example.com/next", "http://example.com:443/hop1", "http", true},
+		{"current port matches next scheme default for https", "http://example.com/next", "https://example.com:80/hop1", "https", true},
 		{"same scheme", "http://example.com/a", "http://example.com/", "http", false},
 		{"other host", "https://other.com/a", "http://example.com/", "http", false},
 		{"subdomain", "https://www.example.com/a", "http://example.com/", "http", false},
