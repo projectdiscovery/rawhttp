@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	nurl "net/url"
 	"slices"
@@ -135,6 +134,12 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 	if err != nil {
 		return nil, err
 	}
+	lowerURL := strings.ToLower(url)
+	if u.Host == "" && (strings.HasPrefix(lowerURL, "http://") || strings.HasPrefix(lowerURL, "https://")) {
+		if absolute, absErr := urlutil.ParseAbsoluteURL(url, true); absErr == nil {
+			u = absolute
+		}
+	}
 
 	if options.AutomaticHostHeader {
 		// add automatic space
@@ -205,9 +210,9 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 		}
 
 		// Raw bytes were written for this origin, so they never leave it,
-		// except a scheme change on the same host keeps them valid.
+		// except a scheme change on the same host and port keeps them valid.
 		if (options.FollowHostRedirects || len(options.CustomRawBytes) > 0) && !dialsTo(loc, protocol, host) {
-			if len(options.CustomRawBytes) == 0 || !sameHostScheme(loc, protocol, host) {
+			if len(options.CustomRawBytes) == 0 || !sameHostScheme(loc, url, protocol) {
 				return r, nil
 			}
 		}
@@ -238,7 +243,7 @@ func dialTarget(rawURL, host string) (string, string) {
 		protocol, port = "https", ":443"
 	}
 
-	if strings.Contains(host, ":") {
+	if strings.Contains(host, ":") && (!strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]")) {
 		return protocol, host
 	}
 
@@ -259,27 +264,26 @@ func dialsTo(rawURL, protocol, addr string) bool {
 	return p == protocol && a == addr
 }
 
-// sameHostScheme reports whether rawURL keeps the host of addr and changes
-// the scheme. The Host header stays valid across such a hop.
-func sameHostScheme(rawURL, protocol, addr string) bool {
-	u, err := urlutil.ParseURL(rawURL, true)
-	if err != nil {
+// sameHostScheme reports whether rawURL keeps the host and port of requestURL
+// and changes only the scheme. A URL without a port only matches another URL
+// without a port, so the Host header stays valid across such a hop.
+func sameHostScheme(rawURL, requestURL, protocol string) bool {
+	next, err := nurl.Parse(rawURL)
+	if err != nil || !next.IsAbs() || next.Host == "" {
 		return false
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme == protocol || (scheme != "http" && scheme != "https") {
+	current, err := nurl.Parse(requestURL)
+	if err != nil || !current.IsAbs() || current.Host == "" {
 		return false
 	}
-	_, a := dialTarget(rawURL, u.Host)
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
+	scheme := strings.ToLower(next.Scheme)
+	if strings.ToLower(current.Scheme) != protocol || scheme == protocol || (scheme != "http" && scheme != "https") {
 		return false
 	}
-	nextHost, _, err := net.SplitHostPort(a)
-	if err != nil {
+	if current.Hostname() != next.Hostname() {
 		return false
 	}
-	return host == nextHost
+	return current.Port() == next.Port()
 }
 
 // hopOptions returns the options for the request that follows a redirect.
@@ -351,7 +355,7 @@ func rawRequestTarget(raw []byte, code int) ([]byte, []byte, bool) {
 		keepsMethod := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
 		keepsNonPost := code == http.StatusMovedPermanently || code == http.StatusFound
 		standard := m == http.MethodPut || m == http.MethodDelete || m == http.MethodPatch
-		if !keepsMethod && !(keepsNonPost && standard) {
+		if !keepsMethod && (!keepsNonPost || !standard) {
 			return nil, nil, false
 		}
 	}

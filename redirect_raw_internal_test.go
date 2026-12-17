@@ -102,11 +102,17 @@ func rawOptions(follow, followHost bool, maxRedirects int) Options {
 func doRaw(t *testing.T, server *httptest.Server, raw string, options Options) (int, string) {
 	t.Helper()
 
+	return doRawWithDialer(t, server.URL, raw, options, new(dialer))
+}
+
+func doRawWithDialer(t *testing.T, url, raw string, options Options, d Dialer) (int, string) {
+	t.Helper()
+
 	options.CustomRawBytes = []byte(raw)
 
-	client := &Client{dialer: new(dialer), Options: &options}
+	client := &Client{dialer: d, Options: &options}
 
-	resp, err := client.DoRawWithOptions("GET", server.URL, "", nil, nil, &options)
+	resp, err := client.DoRawWithOptions("GET", url, "", nil, nil, &options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,6 +128,34 @@ func doRaw(t *testing.T, server *httptest.Server, raw string, options Options) (
 	}
 
 	return resp.StatusCode, string(body)
+}
+
+// remapDialer sends a request for a protocol and address to another test
+// server address, so a scheme change can be tested between two servers
+// listening on different ports.
+type remapDialer struct {
+	inner *dialer
+	remap map[string]string
+}
+
+func (d *remapDialer) target(protocol, addr string) string {
+	if mapped, ok := d.remap[protocol+" "+addr]; ok {
+		return mapped
+	}
+
+	return addr
+}
+
+func (d *remapDialer) Dial(protocol, addr string, options *Options) (Conn, error) {
+	return d.inner.Dial(protocol, d.target(protocol, addr), options)
+}
+
+func (d *remapDialer) DialTimeout(protocol, addr string, timeout time.Duration, options *Options) (Conn, error) {
+	return d.inner.DialTimeout(protocol, d.target(protocol, addr), timeout, options)
+}
+
+func (d *remapDialer) DialWithProxy(protocol, addr, proxyURL string, timeout time.Duration, options *Options) (Conn, error) {
+	return d.inner.DialWithProxy(protocol, d.target(protocol, addr), proxyURL, timeout, options)
 }
 
 func hopLines(hops []rawHop) []string {
@@ -253,9 +287,14 @@ func TestCustomRawBytesRedirectMethods(t *testing.T) {
 		{"POST 302", post, http.StatusFound, []string{postHop0}},
 		{"POST 303", post, http.StatusSeeOther, []string{postHop0}},
 		{"PUT 301", put, http.StatusMovedPermanently, followed("PUT /hop0 HTTP/1.1")},
+		{"PUT 302", put, http.StatusFound, followed("PUT /hop0 HTTP/1.1")},
+		{"DELETE 301", del, http.StatusMovedPermanently, followed("DELETE /hop0 HTTP/1.1")},
 		{"DELETE 302", del, http.StatusFound, followed("DELETE /hop0 HTTP/1.1")},
 		{"PATCH 301", patch, http.StatusMovedPermanently, followed("PATCH /hop0 HTTP/1.1")},
+		{"PATCH 302", patch, http.StatusFound, followed("PATCH /hop0 HTTP/1.1")},
 		{"PUT 303", put, http.StatusSeeOther, []string{"PUT /hop0 HTTP/1.1"}},
+		{"DELETE 303", del, http.StatusSeeOther, []string{"DELETE /hop0 HTTP/1.1"}},
+		{"PATCH 303", patch, http.StatusSeeOther, []string{"PATCH /hop0 HTTP/1.1"}},
 		{"HEAD 301", head, http.StatusMovedPermanently, followed("HEAD /hop0 HTTP/1.1")},
 		{"GET 303", rawGetHop0, http.StatusSeeOther, followed(getHop0)},
 	}
@@ -291,6 +330,7 @@ func TestCustomRawBytesRedirectLeavingOrigin(t *testing.T) {
 		"other host name":       "http://localhost:{port}/landing",
 		"other host and scheme": "https://localhost:{port}/landing",
 		"other port":            other.URL + "/landing",
+		"other port and scheme": "https" + strings.TrimPrefix(other.URL, "http") + "/landing",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -314,38 +354,150 @@ func TestCustomRawBytesRedirectLeavingOrigin(t *testing.T) {
 	}
 }
 
-// A redirect that changes only the scheme on the same host keeps the raw
-// Host header valid, so it is followed over the new scheme.
+// A redirect that changes only the scheme on the same host and port keeps the
+// raw Host header valid, so it is followed over the new scheme.
 func TestCustomRawBytesFollowsSameHostSchemeChange(t *testing.T) {
 	t.Parallel()
 
-	var (
-		lock       sync.Mutex
-		line, host string
-	)
-	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
-		lock.Lock()
-		line = req.Method + " " + req.RequestURI + " " + req.Proto
-		host = req.Host
-		lock.Unlock()
-		_, _ = io.WriteString(resp, "landed")
-	}))
-	t.Cleanup(tlsServer.Close)
+	for name, options := range map[string]Options{
+		"follow redirects":          rawOptions(true, false, 5),
+		"FollowHostRedirects alone": rawOptions(false, true, 5),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	server, seen := rawRedirectServer(t, map[string]redirect{
-		hop0: {http.StatusFound, tlsServer.URL + nextPath},
-	})
+			var (
+				lock       sync.Mutex
+				line, host string
+			)
+			tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+				lock.Lock()
+				line = req.Method + " " + req.RequestURI + " " + req.Proto
+				host = req.Host
+				lock.Unlock()
+				_, _ = io.WriteString(resp, "landed")
+			}))
+			t.Cleanup(tlsServer.Close)
 
-	status, body := doRaw(t, server, rawGetHop0, rawOptions(true, false, 5))
+			server, seen := rawRedirectServer(t, map[string]redirect{
+				hop0: {http.StatusFound, "https://{addr}" + nextPath},
+			})
+			addr := server.Listener.Addr().String()
+			d := &remapDialer{
+				inner: new(dialer),
+				remap: map[string]string{"https " + addr: tlsServer.Listener.Addr().String()},
+			}
 
-	if got := hopLines(seen()); status != http.StatusOK || body != "landed" || !slices.Equal(got, []string{getHop0}) {
-		t.Errorf("status = %d, body = %q, requests = %q; want %d, %q, [%s]", status, body, got, http.StatusOK, "landed", getHop0)
+			status, body := doRawWithDialer(t, server.URL, rawGetHop0, options, d)
+
+			if got := hopLines(seen()); status != http.StatusOK || body != "landed" || !slices.Equal(got, []string{getHop0}) {
+				t.Errorf("status = %d, body = %q, requests = %q; want %d, %q, [%s]", status, body, got, http.StatusOK, "landed", getHop0)
+			}
+
+			lock.Lock()
+			defer lock.Unlock()
+			if line != "GET "+nextPath+" HTTP/1.1" || host != "raw.test" {
+				t.Errorf("tls request = %q host = %q; want %q host raw.test", line, host, "GET "+nextPath+" HTTP/1.1")
+			}
+		})
+	}
+}
+
+// An https-to-http redirect on the same host and port is also followed with
+// the raw Host header.
+func TestCustomRawBytesFollowsSameHostSchemeDowngrade(t *testing.T) {
+	t.Parallel()
+
+	for name, options := range map[string]Options{
+		"follow redirects":          rawOptions(true, false, 5),
+		"FollowHostRedirects alone": rawOptions(false, true, 5),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			landing, landingSeen := rawRedirectServer(t, nil)
+
+			var tlsServer *httptest.Server
+			tlsServer = httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+				resp.Header().Set("Location", "http"+strings.TrimPrefix(tlsServer.URL, "https")+nextPath)
+				resp.Header().Set("Content-Length", "8")
+				resp.WriteHeader(http.StatusFound)
+				_, _ = io.WriteString(resp, "redirect")
+			}))
+			t.Cleanup(tlsServer.Close)
+
+			tlsAddr := tlsServer.Listener.Addr().String()
+			d := &remapDialer{
+				inner: new(dialer),
+				remap: map[string]string{"http " + tlsAddr: landing.Listener.Addr().String()},
+			}
+
+			status, body := doRawWithDialer(t, tlsServer.URL, rawGetHop0, options, d)
+
+			if status != http.StatusOK || body != "landed" {
+				t.Errorf("status = %d, body = %q; want %d, %q", status, body, http.StatusOK, "landed")
+			}
+
+			hops := landingSeen()
+			if len(hops) != 1 || hops[0].line != "GET "+nextPath+" HTTP/1.1" || hops[0].host != "raw.test" {
+				t.Errorf("http requests = %+v; want one GET %s host raw.test", hops, nextPath)
+			}
+		})
+	}
+}
+
+// A scheme change between URLs without a port is followed for single-label
+// hosts and IPv6 literals too.
+func TestCustomRawBytesFollowsSameHostSchemeWithoutPort(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, requestURL, location, requestAddr, redirectAddr string
+	}{
+		{"single-label host", "http://backend/", "https://backend" + nextPath, "backend:80", "backend:443"},
+		{"IPv6 literal", "http://[::1]/", "https://[::1]" + nextPath, "[::1]:80", "[::1]:443"},
 	}
 
-	lock.Lock()
-	defer lock.Unlock()
-	if line != "GET "+nextPath+" HTTP/1.1" || host != "raw.test" {
-		t.Errorf("tls request = %q host = %q; want %q host raw.test", line, host, "GET "+nextPath+" HTTP/1.1")
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				lock       sync.Mutex
+				line, host string
+			)
+			tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+				lock.Lock()
+				line = req.Method + " " + req.RequestURI + " " + req.Proto
+				host = req.Host
+				lock.Unlock()
+				_, _ = io.WriteString(resp, "landed")
+			}))
+			t.Cleanup(tlsServer.Close)
+
+			server, seen := rawRedirectServer(t, map[string]redirect{
+				hop0: {http.StatusFound, test.location},
+			})
+			d := &remapDialer{
+				inner: new(dialer),
+				remap: map[string]string{
+					"http " + test.requestAddr:   server.Listener.Addr().String(),
+					"https " + test.redirectAddr: tlsServer.Listener.Addr().String(),
+				},
+			}
+
+			status, body := doRawWithDialer(t, test.requestURL, rawGetHop0, rawOptions(true, false, 5), d)
+
+			if got := hopLines(seen()); status != http.StatusOK || body != "landed" || !slices.Equal(got, []string{getHop0}) {
+				t.Errorf("status = %d, body = %q, requests = %q; want %d, %q, [%s]", status, body, got, http.StatusOK, "landed", getHop0)
+			}
+
+			lock.Lock()
+			defer lock.Unlock()
+			if line != "GET "+nextPath+" HTTP/1.1" || host != "raw.test" {
+				t.Errorf("tls request = %q host = %q; want %q host raw.test", line, host, "GET "+nextPath+" HTTP/1.1")
+			}
+		})
 	}
 }
 
@@ -353,25 +505,56 @@ func TestSameHostScheme(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name, rawURL, protocol, addr string
-		want                         bool
+		name, rawURL, requestURL, protocol string
+		want                               bool
 	}{
-		{"http to https", "https://example.com/a", "http", "example.com:80", true},
-		{"https to http", "http://example.com/a", "https", "example.com:443", true},
-		{"different port allowed on scheme change", "https://example.com:8443/a", "http", "example.com:80", true},
-		{"same scheme", "http://example.com/a", "http", "example.com:80", false},
-		{"other host", "https://other.com/a", "http", "example.com:80", false},
-		{"subdomain", "https://www.example.com/a", "http", "example.com:80", false},
-		{"other scheme", "ftp://example.com/a", "http", "example.com:80", false},
-		{"invalid URL", "%zz", "http", "example.com:80", false},
+		{"http to https", "https://example.com/a", "http://example.com/", "http", true},
+		{"https to http", "http://example.com/a", "https://example.com/", "https", true},
+		{"same explicit port", "https://example.com:8443/a", "http://example.com:8443/", "http", true},
+		{"different explicit port", "https://example.com:8443/a", "http://example.com:80/", "http", false},
+		{"port moves to default", "https://example.com/a", "http://example.com:8080/", "http", false},
+		{"port leaves default", "https://example.com:8443/a", "http://example.com/", "http", false},
+		{"explicit default port moves to default", "https://example.com/a", "http://example.com:80/", "http", false},
+		{"same scheme", "http://example.com/a", "http://example.com/", "http", false},
+		{"other host", "https://other.com/a", "http://example.com/", "http", false},
+		{"subdomain", "https://www.example.com/a", "http://example.com/", "http", false},
+		{"other scheme", "ftp://example.com/a", "http://example.com/", "http", false},
+		{"invalid URL", "%zz", "http://example.com/", "http", false},
+		{"single-label host", "https://backend/a", "http://backend/", "http", true},
+		{"portless IPv6", "https://[::1]/a", "http://[::1]/", "http", true},
+		{"IPv6 same explicit port", "https://[::1]:8443/a", "http://[::1]:8443/", "http", true},
+		{"IPv6 different explicit port", "https://[::1]:8443/a", "http://[::1]:80/", "http", false},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := sameHostScheme(test.rawURL, test.protocol, test.addr); got != test.want {
-				t.Errorf("sameHostScheme(%q, %q, %q) = %v, want %v", test.rawURL, test.protocol, test.addr, got, test.want)
+			if got := sameHostScheme(test.rawURL, test.requestURL, test.protocol); got != test.want {
+				t.Errorf("sameHostScheme(%q, %q, %q) = %v, want %v", test.rawURL, test.requestURL, test.protocol, got, test.want)
+			}
+		})
+	}
+}
+
+func TestDialTargetPortlessIPv6(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, rawURL, host, wantProtocol, wantAddr string
+	}{
+		{"https", "https://[::1]/a", "[::1]", "https", "[::1]:443"},
+		{"http", "http://[::1]/a", "[::1]", "http", "[::1]:80"},
+		{"explicit port", "http://[::1]:8080/a", "[::1]:8080", "http", "[::1]:8080"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			protocol, addr := dialTarget(test.rawURL, test.host)
+			if protocol != test.wantProtocol || addr != test.wantAddr {
+				t.Errorf("dialTarget(%q, %q) = %q, %q; want %q, %q", test.rawURL, test.host, protocol, addr, test.wantProtocol, test.wantAddr)
 			}
 		})
 	}
@@ -473,8 +656,11 @@ func TestRedirectRawBytesFollowed(t *testing.T) {
 		{"GET 308", reqA, "/b", http.StatusPermanentRedirect, "GET /b HTTP/1.1" + rawTail},
 		{"POST 307", "POST /a HTTP/1.1" + rawTail, "/b", http.StatusTemporaryRedirect, "POST /b HTTP/1.1" + rawTail},
 		{"PUT 301", "PUT /a HTTP/1.1" + rawTail, "/b", http.StatusMovedPermanently, "PUT /b HTTP/1.1" + rawTail},
+		{"PUT 302", "PUT /a HTTP/1.1" + rawTail, "/b", found, "PUT /b HTTP/1.1" + rawTail},
+		{"DELETE 301", "DELETE /a HTTP/1.1" + rawTail, "/b", http.StatusMovedPermanently, "DELETE /b HTTP/1.1" + rawTail},
 		{"DELETE 302", "DELETE /a HTTP/1.1" + rawTail, "/b", found, "DELETE /b HTTP/1.1" + rawTail},
 		{"PATCH 301", "PATCH /a HTTP/1.1" + rawTail, "/b", http.StatusMovedPermanently, "PATCH /b HTTP/1.1" + rawTail},
+		{"PATCH 302", "PATCH /a HTTP/1.1" + rawTail, "/b", found, "PATCH /b HTTP/1.1" + rawTail},
 		{"PUT 308", "PUT /a HTTP/1.1" + rawTail, "/b", http.StatusPermanentRedirect, "PUT /b HTTP/1.1" + rawTail},
 	})
 }
@@ -493,6 +679,8 @@ func TestRedirectRawBytesRefused(t *testing.T) {
 		{"POST 302", "POST /a HTTP/1.1" + rawTail, "/b", found, ""},
 		{"POST 303", "POST /a HTTP/1.1" + rawTail, "/b", http.StatusSeeOther, ""},
 		{"PUT 303", "PUT /a HTTP/1.1" + rawTail, "/b", http.StatusSeeOther, ""},
+		{"DELETE 303", "DELETE /a HTTP/1.1" + rawTail, "/b", http.StatusSeeOther, ""},
+		{"PATCH 303", "PATCH /a HTTP/1.1" + rawTail, "/b", http.StatusSeeOther, ""},
 		{"lowercase get", "get /a HTTP/1.1" + rawTail, "/b", found, ""},
 		{"absolute-form target", "GET http://h/a HTTP/1.1" + rawTail, "/b", found, ""},
 		{"asterisk target", "OPTIONS * HTTP/1.1" + rawTail, "/b", http.StatusTemporaryRedirect, ""},
