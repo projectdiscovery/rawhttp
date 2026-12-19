@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/projectdiscovery/fastdialer/fastdialer"
@@ -28,11 +27,14 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 		if err != nil {
 			return nil, err
 		}
-		if strings.Contains(proxyAddr, "@") {
-			split := strings.Split(proxyAddr, "@")
-			auth = base64.StdEncoding.EncodeToString([]byte(split[0]))
-			proxyAddr = split[1]
+		if u.User != nil {
+			// Basic auth carries "user:password", not the scheme in front
+			// of them.
+			password, _ := u.User.Password()
+			auth = base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + password))
 		}
+		// keep the credentials out of the error messages
+		proxyAddr = u.Host
 		if fd != nil {
 			netConn, err = fd.Dial(context.TODO(), "tcp", u.Host)
 		} else {

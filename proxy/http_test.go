@@ -1,0 +1,59 @@
+package proxy
+
+import (
+	"encoding/base64"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestHTTPDialerSendsBasicAuth checks that the Proxy-Authorization header
+// carries "user:password" from the proxy URL, also when the password holds
+// an '@', and that the credentials stay out of the error message.
+func TestHTTPDialerSendsBasicAuth(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close() //nolint:errcheck
+
+	gotAuth := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close() //nolint:errcheck
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 4096)
+		n, _ := conn.Read(buf)
+		auth := ""
+		for _, line := range strings.Split(string(buf[:n]), "\r\n") {
+			if name, value, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, "Proxy-Authorization") {
+				auth = strings.TrimSpace(value)
+			}
+		}
+		gotAuth <- auth
+		_, _ = conn.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"))
+	}()
+
+	proxyURL := "http://user:p@ss@" + ln.Addr().String()
+	_, err = HTTPDialer(proxyURL, 5*time.Second)("example.com:80")
+	if err == nil {
+		t.Fatal("expected an error for a 407 answer")
+	}
+	if strings.Contains(err.Error(), "p@ss") {
+		t.Fatalf("error leaks the proxy password: %v", err)
+	}
+
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:p@ss"))
+	select {
+	case got := <-gotAuth:
+		if got != want {
+			t.Fatalf("Proxy-Authorization = %q, want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy got no request")
+	}
+}
