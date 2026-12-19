@@ -79,7 +79,7 @@ func (d *dialer) DialWithProxy(protocol, addr, proxyURL string, timeout time.Dur
 		return nil, fmt.Errorf("proxy error: %w", err)
 	}
 	if protocol == "https" {
-		if c, err = TlsHandshake(c, addr, timeout); err != nil {
+		if c, err = tlsHandshake(c, addr, options.SNI, timeout); err != nil {
 			return nil, fmt.Errorf("tls handshake error: %w", err)
 		}
 	}
@@ -143,11 +143,20 @@ func clientDial(protocol, addr string, timeout time.Duration, options *Options) 
 
 // TlsHandshake tls handshake on a plain connection
 func TlsHandshake(conn net.Conn, addr string, timeout time.Duration) (net.Conn, error) {
+	return tlsHandshake(conn, addr, "", timeout)
+}
+
+// tlsHandshake runs a tls client handshake on conn. The server name is sni
+// when it is set, as for a direct connection, and the host of addr otherwise.
+func tlsHandshake(conn net.Conn, addr, sni string, timeout time.Duration) (net.Conn, error) {
 	colonPos := strings.LastIndex(addr, ":")
 	if colonPos == -1 {
 		colonPos = len(addr)
 	}
 	hostname := addr[:colonPos]
+	if sni != "" {
+		hostname = sni
+	}
 
 	var (
 		ctx    context.Context
