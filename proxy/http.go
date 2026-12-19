@@ -33,8 +33,9 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 			password, _ := u.User.Password()
 			auth = base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + password))
 		}
-		// keep the credentials out of the error messages
-		proxyAddr = u.Host
+		// keep the credentials out of the error messages; a local, so the
+		// returned DialFunc can be called again and concurrently
+		proxyHost := u.Host
 		if fd != nil {
 			netConn, err = fd.Dial(context.TODO(), "tcp", u.Host)
 		} else {
@@ -62,7 +63,7 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 			return nil, err
 		}
 		if resp.Status.Code != 200 {
-			return nil, fmt.Errorf("could not connect to proxy: %s status code: %d", proxyAddr, resp.Status.Code)
+			return nil, fmt.Errorf("could not connect to proxy: %s status code: %d", proxyHost, resp.Status.Code)
 		}
 
 		return netConn, nil

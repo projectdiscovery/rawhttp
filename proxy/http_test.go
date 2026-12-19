@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -55,5 +56,52 @@ func TestHTTPDialerSendsBasicAuth(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("proxy got no request")
+	}
+}
+
+// TestHTTPDialerCanBeCalledAgain checks that one DialFunc works for several
+// calls, also at the same time, with and without credentials in the URL.
+func TestHTTPDialerCanBeCalledAgain(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close() //nolint:errcheck
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close() //nolint:errcheck
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				_, _ = conn.Read(make([]byte, 4096))
+				_, _ = conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+			}()
+		}
+	}()
+
+	for _, proxyURL := range []string{"http://" + ln.Addr().String(), "http://user:pass@" + ln.Addr().String()} {
+		dial := HTTPDialer(proxyURL, 5*time.Second)
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				conn, err := dial("example.com:80")
+				if err != nil {
+					errs <- err
+					return
+				}
+				_ = conn.Close()
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("%s: dial failed: %v", proxyURL, err)
+		}
 	}
 }
