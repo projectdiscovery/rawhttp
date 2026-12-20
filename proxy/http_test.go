@@ -173,3 +173,78 @@ func TestHTTPDialerClosesConnOnNon200(t *testing.T) {
 		t.Fatal("timed out waiting for the proxy connection to close")
 	}
 }
+
+// TestHTTPDialerBoundsConnectExchange checks that the timeout bounds writing
+// the CONNECT request and reading the answer.
+func TestHTTPDialerBoundsConnectExchange(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close() //nolint:errcheck
+
+	release := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close() //nolint:errcheck
+		_, _ = conn.Read(make([]byte, 4096))
+		<-release
+	}()
+
+	timeout := 100 * time.Millisecond
+	result := make(chan error, 1)
+	go func() {
+		_, err := HTTPDialer("http://"+ln.Addr().String(), timeout)("example.com:80")
+		result <- err
+	}()
+
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("expected a timeout error")
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatalf("dial blocked longer than the %s timeout", timeout)
+	}
+	close(release)
+}
+
+// TestHTTPDialerClearsDeadlineAfterConnect checks that the connection returned
+// after a successful CONNECT is usable past the connect timeout.
+func TestHTTPDialerClearsDeadlineAfterConnect(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close() //nolint:errcheck
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close() //nolint:errcheck
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = conn.Read(make([]byte, 4096))
+		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+		_, _ = conn.Read(make([]byte, 4096))
+	}()
+
+	conn, err := HTTPDialer("http://"+ln.Addr().String(), 100*time.Millisecond)("example.com:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		_ = conn.Close()
+		t.Fatalf("connection kept the connect deadline: %v", err)
+	}
+	_ = conn.Close()
+	<-done
+}

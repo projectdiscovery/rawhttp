@@ -40,13 +40,24 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 		// returned DialFunc can be called again and concurrently
 		proxyHost := u.Host
 		if fd != nil {
-			netConn, err = fd.Dial(context.TODO(), "tcp", u.Host)
+			ctx := context.TODO()
+			if timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(context.Background(), timeout)
+				defer cancel()
+			}
+			netConn, err = fd.Dial(ctx, "tcp", u.Host)
 		} else {
 			netConn, err = net.DialTimeout("tcp", u.Host, timeout)
 		}
 
 		if err != nil {
 			return nil, err
+		}
+		if timeout > 0 {
+			if err = netConn.SetDeadline(time.Now().Add(timeout)); err != nil {
+				return nil, err
+			}
 		}
 		conn := client.NewClient(netConn)
 
@@ -68,6 +79,11 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 		if resp.Status.Code != 200 {
 			err = fmt.Errorf("could not connect to proxy: %s status code: %d", proxyHost, resp.Status.Code)
 			return nil, err
+		}
+		if timeout > 0 {
+			if err = netConn.SetDeadline(time.Time{}); err != nil {
+				return nil, err
+			}
 		}
 
 		return netConn, nil
