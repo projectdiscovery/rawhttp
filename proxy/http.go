@@ -25,6 +25,9 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 		}()
 		u, err := url.Parse(proxyAddr)
 		if err != nil {
+			if urlErr, ok := err.(*url.Error); ok {
+				urlErr.URL = RedactProxyURL(urlErr.URL)
+			}
 			return nil, err
 		}
 		if u.User != nil {
