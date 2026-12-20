@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/projectdiscovery/rawhttp/client"
 )
 
 // TestRedirectDropsCredentialsForAnotherHost checks that, like net/http, a
@@ -100,5 +102,78 @@ func TestIsDomainOrSubdomain(t *testing.T) {
 		if got := isDomainOrSubdomain(tc.sub, tc.parent); got != tc.want {
 			t.Errorf("isDomainOrSubdomain(%q, %q) = %v, want %v", tc.sub, tc.parent, got, tc.want)
 		}
+	}
+}
+
+// TestRedirectDropsCustomHeaderCredentialsForAnotherHost checks the same rule
+// for Options.CustomHeaders, which replace the headers argument.
+func TestRedirectDropsCustomHeaderCredentialsForAnotherHost(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]http.Header{}
+	record := func(name string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			got[name] = r.Header.Clone()
+			mu.Unlock()
+		}
+	}
+
+	other := httptest.NewServer(record("other"))
+	defer other.Close()
+	otherURL := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/cross", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, otherURL+"/landing", http.StatusFound)
+	})
+	mux.HandleFunc("/same", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/landing", http.StatusFound)
+	})
+	mux.HandleFunc("/landing", record("same"))
+	origin := httptest.NewServer(mux)
+	defer origin.Close()
+
+	opts := &Options{
+		Timeout: 5e9, FollowRedirects: true, MaxRedirects: 5, AutomaticHostHeader: true, AutomaticContentLength: true,
+		CustomHeaders: client.Headers{
+			// CustomHeaders replace the headers argument, Host included
+			{Key: "Host", Value: strings.TrimPrefix(origin.URL, "http://")},
+			{Key: "Authorization", Value: "Bearer secret"},
+			{Key: "Cookie", Value: "session=secret"},
+			{Key: "X-Custom", Value: "kept"},
+		},
+	}
+	c := NewClient(opts)
+	for _, path := range []string{"/cross", "/same"} {
+		resp, err := c.DoRawWithOptions(http.MethodGet, origin.URL+path, "", nil, nil, opts)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	cross, same := got["other"], got["same"]
+	if cross == nil || same == nil {
+		t.Fatalf("redirects were not followed: %v", got)
+	}
+	if v := cross.Get("Authorization"); v != "" {
+		t.Errorf("another host got Authorization %q", v)
+	}
+	if v := cross.Get("Cookie"); v != "" {
+		t.Errorf("another host got Cookie %q", v)
+	}
+	if v := cross.Get("X-Custom"); v != "kept" {
+		t.Errorf("another host got X-Custom %q, want kept", v)
+	}
+	if v := same.Get("Authorization"); v != "Bearer secret" {
+		t.Errorf("same host got Authorization %q", v)
+	}
+	if len(opts.CustomHeaders) != 4 {
+		t.Errorf("the caller's CustomHeaders were changed: %v", opts.CustomHeaders)
 	}
 }

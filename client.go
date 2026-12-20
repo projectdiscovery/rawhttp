@@ -13,6 +13,7 @@ import (
 
 	"github.com/projectdiscovery/fastdialer/fastdialer"
 	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/rawhttp/client"
 	retryablehttp "github.com/projectdiscovery/retryablehttp-go"
 	urlutil "github.com/projectdiscovery/utils/url"
 )
@@ -219,7 +220,8 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 			}
 		}
 
-		next, followable := hopOptions(options, locationHeader, resp.Status.Code)
+		crossHost := !keepsCredentials(loc, redirectstatus.initialHost)
+		next, followable := hopOptions(options, locationHeader, resp.Status.Code, crossHost)
 		if !followable {
 			return r, nil
 		}
@@ -231,7 +233,12 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 		}
 		redirectstatus.Current++
 
-		return c.do(method, loc, uripath, redirectHeaders(headers, loc, redirectstatus.initialHost), body, redirectstatus, next)
+		nextHeaders := headers
+		if crossHost {
+			nextHeaders = withoutCredentials(headers)
+		}
+
+		return c.do(method, loc, uripath, nextHeaders, body, redirectstatus, next)
 	}
 
 	return r, err
@@ -327,8 +334,15 @@ func sameHostScheme(rawURL, requestURL, protocol string) bool {
 // cannot be followed that way. locationHeader is the Location as the server
 // sent it; it is resolved against the request-target that was sent, not
 // against the dialed URL.
-func hopOptions(options *Options, locationHeader string, code int) (*Options, bool) {
+func hopOptions(options *Options, locationHeader string, code int, crossHost bool) (*Options, bool) {
 	if len(options.CustomRawBytes) == 0 {
+		if crossHost && len(options.CustomHeaders) > 0 {
+			// CustomHeaders replace the headers argument, so they need the
+			// same filter on a hop to another host
+			hop := *options
+			hop.CustomHeaders = withoutCustomCredentials(options.CustomHeaders)
+			return &hop, true
+		}
 		return options, true
 	}
 
@@ -435,20 +449,38 @@ type RedirectStatus struct {
 // host that is neither the initial host nor one of its subdomains.
 var sensitiveRedirectHeaders = []string{"Authorization", "Www-Authenticate", "Cookie", "Cookie2"}
 
-// redirectHeaders returns the headers for the request that follows a redirect
-// to loc. Like net/http, it keeps credentials only when loc's host is the
-// initial host or one of its subdomains; the caller's map is never changed.
-func redirectHeaders(headers map[string][]string, loc, initialHost string) map[string][]string {
+// keepsCredentials reports whether a redirect to loc may carry credentials:
+// like net/http, only when loc's host is the initial host or one of its
+// subdomains.
+func keepsCredentials(loc, initialHost string) bool {
 	next, err := parseURL(loc)
-	if err != nil || initialHost == "" || isDomainOrSubdomain(next.Hostname(), initialHost) {
-		return headers
-	}
+	return err != nil || initialHost == "" || isDomainOrSubdomain(next.Hostname(), initialHost)
+}
+
+func isSensitiveRedirectHeader(name string) bool {
+	name = strings.TrimSpace(name)
+	return slices.ContainsFunc(sensitiveRedirectHeaders, func(s string) bool { return strings.EqualFold(s, name) })
+}
+
+// withoutCredentials returns a copy of headers without the credential
+// headers; the caller's map is never changed.
+func withoutCredentials(headers map[string][]string) map[string][]string {
 	out := make(map[string][]string, len(headers))
 	for name, values := range headers {
-		if slices.ContainsFunc(sensitiveRedirectHeaders, func(s string) bool { return strings.EqualFold(s, strings.TrimSpace(name)) }) {
-			continue
+		if !isSensitiveRedirectHeader(name) {
+			out[name] = values
 		}
-		out[name] = values
+	}
+	return out
+}
+
+// withoutCustomCredentials is withoutCredentials for Options.CustomHeaders.
+func withoutCustomCredentials(headers client.Headers) client.Headers {
+	out := make(client.Headers, 0, len(headers))
+	for _, h := range headers {
+		if !isSensitiveRedirectHeader(h.Key) {
+			out = append(out, h)
+		}
 	}
 	return out
 }
