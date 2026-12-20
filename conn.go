@@ -79,9 +79,12 @@ func (d *dialer) DialWithProxy(protocol, addr, proxyURL string, timeout time.Dur
 		return nil, fmt.Errorf("proxy error: %w", err)
 	}
 	if protocol == "https" {
-		if c, err = tlsHandshake(c, addr, options.SNI, timeout); err != nil {
+		tlsConn, err := tlsHandshake(c, addr, options.SNI, timeout)
+		if err != nil {
+			_ = c.Close()
 			return nil, fmt.Errorf("tls handshake error: %w", err)
 		}
+		c = tlsConn
 	}
 	return &conn{
 		Client: client.NewClient(c),
@@ -138,6 +141,9 @@ func clientDial(protocol, addr string, timeout time.Duration, options *Options) 
 		}
 	}
 
+	if options.SNI != "" {
+		ctx = context.WithValue(ctx, fastdialer.SniName, options.SNI)
+	}
 	return options.FastDialer.DialTLS(ctx, "tcp", addr)
 }
 
