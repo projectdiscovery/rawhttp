@@ -1,11 +1,13 @@
 package rawhttp
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/projectdiscovery/rawhttp/client"
 )
@@ -26,8 +28,9 @@ func TestRedirectDropsCredentialsForAnotherHost(t *testing.T) {
 
 	other := httptest.NewServer(record("other"))
 	defer other.Close()
-	// the same server under another host name: 127.0.0.1 -> localhost
-	otherURL := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
+	// the same server under another host name, which the test dialer maps
+	// back to 127.0.0.1
+	otherURL := strings.Replace(other.URL, "127.0.0.1", otherTestHost, 1)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/cross", func(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +49,7 @@ func TestRedirectDropsCredentialsForAnotherHost(t *testing.T) {
 		"X-Custom":      {"kept"},
 	}
 	c := NewClient(&Options{Timeout: 5e9, FollowRedirects: true, MaxRedirects: 5, AutomaticHostHeader: true, AutomaticContentLength: true})
+	c.dialer = otherHostDialer{c.dialer}
 
 	for _, path := range []string{"/cross", "/same"} {
 		resp, err := c.DoRaw(http.MethodGet, origin.URL+path, "", headers, nil)
@@ -84,6 +88,28 @@ func TestRedirectDropsCredentialsForAnotherHost(t *testing.T) {
 	}
 }
 
+// otherTestHost is a host name that only otherHostDialer resolves. Using it
+// instead of "localhost" keeps the tests off the system resolver, which on
+// some systems answers ::1 first while the test servers listen on 127.0.0.1.
+const otherTestHost = "other-host.test"
+
+type otherHostDialer struct{ Dialer }
+
+func mapOtherHost(addr string) string {
+	if host, port, err := net.SplitHostPort(addr); err == nil && host == otherTestHost {
+		return net.JoinHostPort("127.0.0.1", port)
+	}
+	return addr
+}
+
+func (d otherHostDialer) Dial(protocol, addr string, options *Options) (Conn, error) {
+	return d.Dialer.Dial(protocol, mapOtherHost(addr), options)
+}
+
+func (d otherHostDialer) DialTimeout(protocol, addr string, timeout time.Duration, options *Options) (Conn, error) {
+	return d.Dialer.DialTimeout(protocol, mapOtherHost(addr), timeout, options)
+}
+
 func TestIsDomainOrSubdomain(t *testing.T) {
 	for _, tc := range []struct {
 		sub, parent string
@@ -120,7 +146,7 @@ func TestRedirectDropsCustomHeaderCredentialsForAnotherHost(t *testing.T) {
 
 	other := httptest.NewServer(record("other"))
 	defer other.Close()
-	otherURL := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
+	otherURL := strings.Replace(other.URL, "127.0.0.1", otherTestHost, 1)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/cross", func(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +170,7 @@ func TestRedirectDropsCustomHeaderCredentialsForAnotherHost(t *testing.T) {
 		},
 	}
 	c := NewClient(opts)
+	c.dialer = otherHostDialer{c.dialer}
 	for _, path := range []string{"/cross", "/same"} {
 		resp, err := c.DoRawWithOptions(http.MethodGet, origin.URL+path, "", nil, nil, opts)
 		if err != nil {
