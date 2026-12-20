@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	nurl "net/url"
 	"slices"
@@ -141,6 +142,9 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 	}
 
 	protocol, host := dialTarget(url, u.Host)
+	if redirectstatus != nil && redirectstatus.Current == 0 {
+		redirectstatus.initialHost = u.Hostname()
+	}
 
 	// standard path
 	path := u.Path
@@ -227,7 +231,7 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 		}
 		redirectstatus.Current++
 
-		return c.do(method, loc, uripath, headers, body, redirectstatus, next)
+		return c.do(method, loc, uripath, redirectHeaders(headers, loc, redirectstatus.initialHost), body, redirectstatus, next)
 	}
 
 	return r, err
@@ -422,4 +426,44 @@ type RedirectStatus struct {
 	FollowRedirects bool
 	MaxRedirects    int
 	Current         int
+
+	// initialHost is the host name of the first request of the chain.
+	initialHost string
+}
+
+// sensitiveRedirectHeaders are the headers net/http drops on a redirect to a
+// host that is neither the initial host nor one of its subdomains.
+var sensitiveRedirectHeaders = []string{"Authorization", "Www-Authenticate", "Cookie", "Cookie2"}
+
+// redirectHeaders returns the headers for the request that follows a redirect
+// to loc. Like net/http, it keeps credentials only when loc's host is the
+// initial host or one of its subdomains; the caller's map is never changed.
+func redirectHeaders(headers map[string][]string, loc, initialHost string) map[string][]string {
+	next, err := parseURL(loc)
+	if err != nil || initialHost == "" || isDomainOrSubdomain(next.Hostname(), initialHost) {
+		return headers
+	}
+	out := make(map[string][]string, len(headers))
+	for name, values := range headers {
+		if slices.ContainsFunc(sensitiveRedirectHeaders, func(s string) bool { return strings.EqualFold(s, strings.TrimSpace(name)) }) {
+			continue
+		}
+		out[name] = values
+	}
+	return out
+}
+
+// isDomainOrSubdomain reports whether sub is parent or a subdomain of it,
+// ignoring case and a trailing dot.
+func isDomainOrSubdomain(sub, parent string) bool {
+	sub = strings.TrimSuffix(strings.ToLower(sub), ".")
+	parent = strings.TrimSuffix(strings.ToLower(parent), ".")
+	if sub == parent {
+		return true
+	}
+	// an IP address has no subdomains
+	if strings.ContainsAny(parent, ":") || net.ParseIP(parent) != nil {
+		return false
+	}
+	return strings.HasSuffix(sub, "."+parent)
 }

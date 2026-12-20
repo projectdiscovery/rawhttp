@@ -1,0 +1,104 @@
+package rawhttp
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// TestRedirectDropsCredentialsForAnotherHost checks that, like net/http, a
+// redirect to another host does not receive Authorization or Cookie, while
+// other headers and a redirect on the same host keep them.
+func TestRedirectDropsCredentialsForAnotherHost(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]http.Header{}
+	record := func(name string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			got[name] = r.Header.Clone()
+			mu.Unlock()
+		}
+	}
+
+	other := httptest.NewServer(record("other"))
+	defer other.Close()
+	// the same server under another host name: 127.0.0.1 -> localhost
+	otherURL := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/cross", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, otherURL+"/landing", http.StatusFound)
+	})
+	mux.HandleFunc("/same", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/landing", http.StatusFound)
+	})
+	mux.HandleFunc("/landing", record("same"))
+	origin := httptest.NewServer(mux)
+	defer origin.Close()
+
+	headers := map[string][]string{
+		"Authorization": {"Bearer secret"},
+		"Cookie":        {"session=secret"},
+		"X-Custom":      {"kept"},
+	}
+	c := NewClient(&Options{Timeout: 5e9, FollowRedirects: true, MaxRedirects: 5, AutomaticHostHeader: true, AutomaticContentLength: true})
+
+	for _, path := range []string{"/cross", "/same"} {
+		resp, err := c.DoRaw(http.MethodGet, origin.URL+path, "", headers, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	cross, same := got["other"], got["same"]
+	if cross == nil || same == nil {
+		t.Fatalf("redirects were not followed: %v", got)
+	}
+	if v := cross.Get("Authorization"); v != "" {
+		t.Errorf("another host got Authorization %q", v)
+	}
+	if v := cross.Get("Cookie"); v != "" {
+		t.Errorf("another host got Cookie %q", v)
+	}
+	if v := cross.Get("X-Custom"); v != "kept" {
+		t.Errorf("another host got X-Custom %q, want kept", v)
+	}
+	if v := same.Get("Authorization"); v != "Bearer secret" {
+		t.Errorf("same host got Authorization %q", v)
+	}
+	if v := same.Get("Cookie"); v != "session=secret" {
+		t.Errorf("same host got Cookie %q", v)
+	}
+	if len(headers["Authorization"]) != 1 || len(headers["Cookie"]) != 1 {
+		t.Errorf("the caller's headers were changed: %v", headers)
+	}
+}
+
+func TestIsDomainOrSubdomain(t *testing.T) {
+	for _, tc := range []struct {
+		sub, parent string
+		want        bool
+	}{
+		{"example.com", "example.com", true},
+		{"API.Example.com", "example.com", true},
+		{"example.com.", "example.com", true},
+		{"badexample.com", "example.com", false},
+		{"example.com", "api.example.com", false},
+		{"evil.com", "example.com", false},
+		{"127.0.0.1", "127.0.0.1", true},
+		{"1.127.0.0.1", "127.0.0.1", false},
+		{"localhost", "127.0.0.1", false},
+	} {
+		if got := isDomainOrSubdomain(tc.sub, tc.parent); got != tc.want {
+			t.Errorf("isDomainOrSubdomain(%q, %q) = %v, want %v", tc.sub, tc.parent, got, tc.want)
+		}
+	}
+}
