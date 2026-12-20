@@ -79,9 +79,12 @@ func (d *dialer) DialWithProxy(protocol, addr, proxyURL string, timeout time.Dur
 		return nil, fmt.Errorf("proxy error: %w", err)
 	}
 	if protocol == "https" {
-		if c, err = TlsHandshake(c, addr, timeout); err != nil {
+		tlsConn, err := TlsHandshake(c, addr, timeout)
+		if err != nil {
+			_ = c.Close()
 			return nil, fmt.Errorf("tls handshake error: %w", err)
 		}
+		c = tlsConn
 	}
 	return &conn{
 		Client: client.NewClient(c),

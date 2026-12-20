@@ -60,7 +60,8 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 			return nil, err
 		}
 		if resp.Status.Code != 200 {
-			return nil, fmt.Errorf("could not connect to proxy: %s status code: %d", proxyAddr, resp.Status.Code)
+			err = fmt.Errorf("could not connect to proxy: %s status code: %d", proxyAddr, resp.Status.Code)
+			return nil, err
 		}
 
 		return netConn, nil
