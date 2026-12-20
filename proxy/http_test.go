@@ -123,3 +123,53 @@ func TestHTTPDialerHidesCredentialsOnParseError(t *testing.T) {
 		}
 	}
 }
+
+// TestHTTPDialerClosesConnOnNon200 checks that the dialed proxy connection is
+// closed when the proxy answers with a status other than 200.
+func TestHTTPDialerClosesConnOnNon200(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close() //nolint:errcheck
+
+	closed := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			closed <- err
+			return
+		}
+		defer conn.Close() //nolint:errcheck
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 4096)
+		if _, err := conn.Read(buf); err != nil {
+			closed <- err
+			return
+		}
+		if _, err := conn.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")); err != nil {
+			closed <- err
+			return
+		}
+		if _, err := conn.Read(buf); err != nil {
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				closed <- err
+				return
+			}
+		}
+		closed <- nil
+	}()
+
+	_, err = HTTPDialer("http://"+ln.Addr().String(), 5*time.Second)("example.com:80")
+	if err == nil {
+		t.Fatal("expected an error for a 407 answer")
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("proxy connection still open after a non-200 answer: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the proxy connection to close")
+	}
+}
