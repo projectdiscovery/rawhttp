@@ -40,15 +40,15 @@ func TestDialWithProxyClosesConnOnTLSHandshakeFailure(t *testing.T) {
 			closed <- err
 			return
 		}
-		// Wait for the TLS ClientHello before sending non-TLS bytes, so the
-		// response read does not buffer them.
+		// Wait for the TLS ClientHello before sending a short non-TLS record
+		// header, so the response read does not buffer them.
 		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		var hello [1]byte
 		if _, err := c.Read(hello[:]); err != nil {
 			closed <- err
 			return
 		}
-		if _, err := c.Write([]byte("not a tls record")); err != nil {
+		if _, err := c.Write([]byte("hello")); err != nil {
 			closed <- err
 			return
 		}
