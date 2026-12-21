@@ -114,7 +114,11 @@ func (c *Client) Close() {
 
 func (c *Client) getConn(protocol, host string, options *Options) (Conn, error) {
 	if options.Proxy != "" {
-		return c.dialer.DialWithProxy(protocol, host, options.Proxy, options.ProxyDialTimeout, options)
+		proxyTimeout := options.ProxyDialTimeout
+		if proxyTimeout == 0 {
+			proxyTimeout = c.Options.ProxyDialTimeout
+		}
+		return c.dialer.DialWithProxy(protocol, host, options.Proxy, proxyTimeout, options)
 	}
 	var conn Conn
 	var err error
