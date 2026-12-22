@@ -11,7 +11,7 @@ type DialFunc func(addr string) (net.Conn, error)
 
 // RedactProxyURL returns raw without any userinfo, so proxy credentials do not
 // show up in error messages. The userinfo ends at the last "@" of the
-// authority, which stops at the first "/" or "?".
+// authority, which stops at the first "/" or "?" unless the password has one.
 func RedactProxyURL(raw string) string {
 	start := 0
 	if i := strings.Index(raw, "://"); i >= 0 {
@@ -21,10 +21,22 @@ func RedactProxyURL(raw string) string {
 	}
 	rest := raw[start:]
 	authority := rest
-	if end := strings.IndexAny(rest, "/?"); end >= 0 {
+	end := strings.IndexAny(rest, "/?")
+	if end >= 0 {
 		authority = rest[:end]
 	}
-	if at := strings.LastIndex(authority, "@"); at >= 0 {
+	at := strings.LastIndex(authority, "@")
+	if at < 0 && end >= 0 {
+		if colon := strings.IndexByte(authority, ':'); colon >= 0 {
+			user, pass := authority[:colon], authority[colon+1:]
+			isHost := net.ParseIP(user) != nil || user == "localhost" || strings.ContainsAny(user, ".[")
+			isPort := pass != "" && strings.Trim(pass, "0123456789") == ""
+			if !isHost && !isPort {
+				at = strings.LastIndex(rest, "@")
+			}
+		}
+	}
+	if at >= 0 {
 		return raw[:start] + rest[at+1:]
 	}
 	return raw

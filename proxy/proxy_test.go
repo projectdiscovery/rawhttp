@@ -29,7 +29,11 @@ func TestRedactProxyURL(t *testing.T) {
 		"http://host/p" + at + "th":                "http://host/p" + at + "th",
 		"http://host:8080?q=a" + at + "b":          "http://host:8080?q=a" + at + "b",
 		proxyURLWith("http://", proxyTestUser+":p"+at+"ss", "host:8080") + "/p" + at: "http://host:8080/p" + at,
-		"http://" + cred: "http://" + cred,
+		proxyURLWith("http://", proxyTestUser+":"+proxyTestPass+"/x", "host:8080"):   "http://host:8080",
+		proxyURLWith("http://", proxyTestUser+":"+proxyTestPass+"?x", "host:8080"):   "http://host:8080",
+		proxyURLWith("", proxyTestUser+":"+proxyTestPass+"/x", "host:8080"):          "host:8080",
+		"http://127.0.0.1:notaport/a" + at + "b":                                     "http://127.0.0.1:notaport/a" + at + "b",
+		"http://" + cred:                                                             "http://" + cred,
 	} {
 		if got := RedactProxyURL(in); got != want {
 			t.Errorf("RedactProxyURL(%q) = %q, want %q", in, got, want)
@@ -44,6 +48,8 @@ func TestProxyParseErrorRedactsURLErr(t *testing.T) {
 		proxyURLWith("http://", proxyTestUser+":p%ss", "127.0.0.1:8080"),
 		proxyURLWith("http://", proxyTestUser+":%zz", "127.0.0.1:8080"),
 		proxyURLWith("http://", proxyTestUser+":"+proxyTestPass+"#123", "127.0.0.1:notaport"),
+		proxyURLWith("http://", proxyTestUser+":"+proxyTestPass+"/x", "127.0.0.1:8080"),
+		proxyURLWith("http://", proxyTestUser+":"+proxyTestPass+"?x", "127.0.0.1:8080"),
 		proxyURLWith("", proxyTestUser+":"+proxyTestPass, "127.0.0.1:8080"),
 	} {
 		for name, err := range map[string]error{
