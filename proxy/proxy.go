@@ -10,36 +10,21 @@ import (
 type DialFunc func(addr string) (net.Conn, error)
 
 // RedactProxyURL returns raw without any userinfo, so proxy credentials do not
-// show up in error messages. The userinfo ends at the last "@" of the
-// authority, which stops at the first "/" or "?" unless the password has one.
+// show up in error messages. It cuts at the last "@", with no guess about the
+// host or the port, so a password with "/", "?" or digits cannot stay in it.
+// The cost is that an "@" in a path or a query drops the host too.
 func RedactProxyURL(raw string) string {
-	start := 0
-	if i := strings.Index(raw, "://"); i >= 0 {
-		start = i + 3
+	at := strings.LastIndex(raw, "@")
+	if at < 0 {
+		return raw
+	}
+	prefix := ""
+	if i := strings.Index(raw[:at], "://"); i >= 0 {
+		prefix = raw[:i+3]
 	} else if strings.HasPrefix(raw, "//") {
-		start = 2
+		prefix = "//"
 	}
-	rest := raw[start:]
-	authority := rest
-	end := strings.IndexAny(rest, "/?")
-	if end >= 0 {
-		authority = rest[:end]
-	}
-	at := strings.LastIndex(authority, "@")
-	if at < 0 && end >= 0 {
-		if colon := strings.IndexByte(authority, ':'); colon >= 0 {
-			user, pass := authority[:colon], authority[colon+1:]
-			isHost := net.ParseIP(user) != nil || user == "localhost" || strings.ContainsAny(user, ".[")
-			isPort := pass != "" && strings.Trim(pass, "0123456789") == ""
-			if !isHost && !isPort {
-				at = strings.LastIndex(rest, "@")
-			}
-		}
-	}
-	if at >= 0 {
-		return raw[:start] + rest[at+1:]
-	}
-	return raw
+	return prefix + raw[at+1:]
 }
 
 // RedactParseError hides the credentials of raw in a url.Parse error: in the
@@ -56,17 +41,6 @@ func RedactParseError(err error, raw string) error {
 		return err
 	}
 	redacted := RedactProxyURL(raw)
-	if redacted == raw && strings.Contains(urlErr.Err.Error(), "invalid port") {
-		// RedactProxyURL kept the URL because the user name looks like a host
-		// (a dot) but the parse failed on the port: cut at the last "@"
-		start := 0
-		if i := strings.Index(raw, "://"); i >= 0 {
-			start = i + 3
-		}
-		if at := strings.LastIndex(raw[start:], "@"); at >= 0 {
-			redacted = raw[:start] + raw[start+at+1:]
-		}
-	}
 	urlErr.URL = redacted
 	if redacted != raw {
 		urlErr.Err = errors.New("invalid proxy URL")
