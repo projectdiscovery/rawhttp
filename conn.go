@@ -158,11 +158,9 @@ func TlsHandshake(conn net.Conn, addr string, timeout time.Duration) (net.Conn, 
 // tlsHandshake runs a tls client handshake on conn. The server name is sni
 // when it is set, as for a direct connection, and the host of addr otherwise.
 func tlsHandshake(conn net.Conn, addr, sni string, timeout time.Duration) (net.Conn, error) {
-	hostname := addr
+	hostname := strings.Trim(addr, "[]")
 	if host, _, err := net.SplitHostPort(addr); err == nil {
 		hostname = host
-	} else {
-		hostname = strings.Trim(addr, "[]")
 	}
 	if sni != "" {
 		hostname = sni
