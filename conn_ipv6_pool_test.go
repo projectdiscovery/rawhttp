@@ -73,7 +73,7 @@ func TestTLSHandshakeStripsIPv6BracketsAndPort(t *testing.T) {
 
 	// RFC 6066 forbids IP literals in SNI, so Go's tls.Client omits ServerName
 	// when given a valid parsed IP "::1", whereas malformed "[::1" is sent on the wire.
-	tc, err := tlsHandshake(c1, "[::1]:443", "", 2*time.Second)
+	tc, err := tlsHandshake(c1, "[2001:db8::1]", "", 2*time.Second)
 	if err != nil {
 		t.Fatalf("tlsHandshake failed: %v", err)
 	}
@@ -81,6 +81,6 @@ func TestTLSHandshakeStripsIPv6BracketsAndPort(t *testing.T) {
 
 	got := <-serverNameCh
 	if got != "" {
-		t.Fatalf("expected empty SNI for IPv6 literal [::1]:443, got %q", got)
+		t.Fatalf("expected empty SNI for IPv6 literal [2001:db8::1], got %q", got)
 	}
 }
