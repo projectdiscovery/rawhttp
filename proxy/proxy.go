@@ -56,6 +56,17 @@ func RedactParseError(err error, raw string) error {
 		return err
 	}
 	redacted := RedactProxyURL(raw)
+	if redacted == raw && strings.Contains(urlErr.Err.Error(), "invalid port") {
+		// RedactProxyURL kept the URL because the user name looks like a host
+		// (a dot) but the parse failed on the port: cut at the last "@"
+		start := 0
+		if i := strings.Index(raw, "://"); i >= 0 {
+			start = i + 3
+		}
+		if at := strings.LastIndex(raw[start:], "@"); at >= 0 {
+			redacted = raw[:start] + raw[start+at+1:]
+		}
+	}
 	urlErr.URL = redacted
 	if redacted != raw {
 		urlErr.Err = errors.New("invalid proxy URL")

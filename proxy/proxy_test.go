@@ -50,6 +50,7 @@ func TestProxyParseErrorRedactsURLErr(t *testing.T) {
 		proxyURLWith("http://", proxyTestUser+":"+proxyTestPass+"#123", "127.0.0.1:notaport"),
 		proxyURLWith("http://", proxyTestUser+":"+proxyTestPass+"/x", "127.0.0.1:8080"),
 		proxyURLWith("http://", proxyTestUser+":"+proxyTestPass+"?x", "127.0.0.1:8080"),
+		proxyURLWith("http://", "john.doe:"+proxyTestPass+"/x", "127.0.0.1:8080"),
 		proxyURLWith("", proxyTestUser+":"+proxyTestPass, "127.0.0.1:8080"),
 	} {
 		for name, err := range map[string]error{
@@ -59,7 +60,7 @@ func TestProxyParseErrorRedactsURLErr(t *testing.T) {
 			if err == nil {
 				t.Fatalf("%s %s: expected a parse error", name, proxyURL)
 			}
-			for _, leak := range []string{"user", "pass", "%ss", "%zz", "123"} {
+			for _, leak := range []string{"user", "john", "pass", "%ss", "%zz", "123"} {
 				if strings.Contains(err.Error(), leak) {
 					t.Errorf("%s %s: error leaks %q: %v", name, proxyURL, leak, err)
 				}
