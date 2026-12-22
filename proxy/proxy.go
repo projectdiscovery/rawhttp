@@ -1,26 +1,52 @@
 package proxy
 
 import (
+	"errors"
 	"net"
+	"net/url"
 	"strings"
 )
 
 type DialFunc func(addr string) (net.Conn, error)
 
 // RedactProxyURL returns raw without any userinfo, so proxy credentials do not
-// show up in error messages.
+// show up in error messages. The userinfo ends at the last "@" of the
+// authority, which stops at the first "/" or "?".
 func RedactProxyURL(raw string) string {
-	start := strings.Index(raw, "://")
-	if start >= 0 {
-		start += 3
+	start := 0
+	if i := strings.Index(raw, "://"); i >= 0 {
+		start = i + 3
 	} else if strings.HasPrefix(raw, "//") {
 		start = 2
-	} else {
-		return raw
 	}
 	rest := raw[start:]
-	if at := strings.LastIndex(rest, "@"); at >= 0 {
+	authority := rest
+	if end := strings.IndexAny(rest, "/?"); end >= 0 {
+		authority = rest[:end]
+	}
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
 		return raw[:start] + rest[at+1:]
 	}
 	return raw
+}
+
+// RedactParseError hides the credentials of raw in a url.Parse error: in the
+// URL it prints and, because Go copies parts of the userinfo into the reason
+// (an invalid escape, a bad port), in the reason too.
+func RedactParseError(err error, raw string) error {
+	urlErr, ok := err.(*url.Error)
+	if !ok {
+		// a schemeless proxy URL with credentials parses with the user name
+		// as scheme, so the dialer's "unknown scheme" error would print it
+		if scheme, _, found := strings.Cut(raw, ":"); found && RedactProxyURL(raw) != raw && strings.Contains(err.Error(), scheme) && !strings.Contains(raw, "://") {
+			return errors.New("invalid proxy URL")
+		}
+		return err
+	}
+	redacted := RedactProxyURL(raw)
+	urlErr.URL = redacted
+	if redacted != raw {
+		urlErr.Err = errors.New("invalid proxy URL")
+	}
+	return urlErr
 }

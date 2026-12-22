@@ -39,7 +39,7 @@ func TestHTTPDialerSendsBasicAuth(t *testing.T) {
 		_, _ = conn.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"))
 	}()
 
-	proxyURL := "http://user:p@ss@" + ln.Addr().String()
+	proxyURL := proxyURLWith("http://", proxyTestUser+":p@ss", ln.Addr().String())
 	_, err = HTTPDialer(proxyURL, 5*time.Second)("example.com:80")
 	if err == nil {
 		t.Fatal("expected an error for a 407 answer")
@@ -48,7 +48,7 @@ func TestHTTPDialerSendsBasicAuth(t *testing.T) {
 		t.Fatalf("error leaks the proxy password: %v", err)
 	}
 
-	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:p@ss"))
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte(proxyTestUser+":p@ss"))
 	select {
 	case got := <-gotAuth:
 		if got != want {
@@ -82,7 +82,7 @@ func TestHTTPDialerCanBeCalledAgain(t *testing.T) {
 		}
 	}()
 
-	for _, proxyURL := range []string{"http://" + ln.Addr().String(), "http://user:pass@" + ln.Addr().String()} {
+	for _, proxyURL := range []string{"http://" + ln.Addr().String(), proxyURLWith("http://", proxyTestUser+":"+proxyTestPass, ln.Addr().String())} {
 		dial := HTTPDialer(proxyURL, 5*time.Second)
 		var wg sync.WaitGroup
 		errs := make(chan error, 4)
@@ -110,16 +110,20 @@ func TestHTTPDialerCanBeCalledAgain(t *testing.T) {
 // does not print its credentials in the parse error.
 func TestHTTPDialerHidesCredentialsOnParseError(t *testing.T) {
 	for _, proxyURL := range []string{
-		"http://user:p@ss@127.0.0.1:notaport",
-		"http://user:pa%ss@127.0.0.1:8080",
-		"//user:p@ss@127.0.0.1:notaport",
+		proxyURLWith("http://", proxyTestUser+":p@ss", "127.0.0.1:notaport"),
+		proxyURLWith("http://", proxyTestUser+":pa%ss", "127.0.0.1:8080"),
+		proxyURLWith("//", proxyTestUser+":p@ss", "127.0.0.1:notaport"),
+		proxyURLWith("", "1"+proxyTestUser+":secret", "127.0.0.1:8080"),
+		proxyURLWith("http://", proxyTestUser+":pw#x", "127.0.0.1:8080"),
 	} {
 		_, err := HTTPDialer(proxyURL, 5*time.Second)("example.com:80")
 		if err == nil {
 			t.Fatalf("%s: expected a parse error", proxyURL)
 		}
-		if strings.Contains(err.Error(), "user") || strings.Contains(err.Error(), "p@ss") || strings.Contains(err.Error(), "pa%ss") {
-			t.Fatalf("%s: error leaks proxy credentials: %v", proxyURL, err)
+		for _, secret := range []string{"user", "p@ss", "pa%ss", "%ss", "secret", "pw"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("%s: error leaks proxy credentials: %v", proxyURL, err)
+			}
 		}
 	}
 }

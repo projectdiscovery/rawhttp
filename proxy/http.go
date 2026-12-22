@@ -25,10 +25,7 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 		}()
 		u, err := url.Parse(proxyAddr)
 		if err != nil {
-			if urlErr, ok := err.(*url.Error); ok {
-				urlErr.URL = RedactProxyURL(urlErr.URL)
-			}
-			return nil, err
+			return nil, RedactParseError(err, proxyAddr)
 		}
 		if u.User != nil {
 			// Basic auth carries "user:password", not the scheme in front

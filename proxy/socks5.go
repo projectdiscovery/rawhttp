@@ -19,9 +19,7 @@ func Socks5Dialer(proxyAddr string, timeout time.Duration) DialFunc {
 		dialer, err = proxy.FromURL(u, proxy.Direct)
 	}
 	if err != nil {
-		if urlErr, ok := err.(*url.Error); ok {
-			urlErr.URL = RedactProxyURL(urlErr.URL)
-		}
+		err = RedactParseError(err, proxyAddr)
 	}
 	return func(addr string) (net.Conn, error) {
 		if err != nil {

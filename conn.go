@@ -65,10 +65,7 @@ func (d *dialer) DialWithProxy(protocol, addr, proxyURL string, timeout time.Dur
 	var c net.Conn
 	u, err := url.Parse(proxyURL)
 	if err != nil {
-		if urlErr, ok := err.(*url.Error); ok {
-			urlErr.URL = proxy.RedactProxyURL(urlErr.URL)
-		}
-		return nil, fmt.Errorf("unsupported proxy error: %w", err)
+		return nil, fmt.Errorf("unsupported proxy error: %w", proxy.RedactParseError(err, proxyURL))
 	}
 	switch u.Scheme {
 	case "http":
