@@ -237,10 +237,10 @@ func (c *client) readResponse(forceReadAll bool) (*Response, error) {
 	if !forceReadAll && IsBodyless(c.method, code) {
 		// keep the reported Content-Length header, but read no body
 		resp.Body = http.NoBody
-	} else if l := resp.ContentLength(); l >= 0 && !forceReadAll {
-		resp.Body = io.LimitReader(resp.Body, l)
 	} else if resp.TransferEncoding() == "chunked" {
 		resp.Body = httputil.NewChunkedReader(resp.Body)
+	} else if l := resp.ContentLength(); l >= 0 && !forceReadAll {
+		resp.Body = io.LimitReader(resp.Body, l)
 	}
 	return &resp, err
 }
@@ -268,26 +268,39 @@ func (r *Response) ContentLength() int64 {
 	return -1
 }
 
-// CloseRequested returns if Reason includes a Connection: close header.
+// CloseRequested returns whether any Connection header contains the "close" token.
 func (r *Response) CloseRequested() bool {
 	for _, h := range r.Headers {
-		if strings.EqualFold(h.Key, "Connection") {
-			return h.Value == "close"
+		if !strings.EqualFold(h.Key, "Connection") {
+			continue
+		}
+		for _, tok := range strings.Split(h.Value, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "close") {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 // TransferEncoding returns the transfer encoding this message was transmitted with.
-// If not is specified by the sender, "identity" is assumed.
+// It is "chunked" when chunked is the last non-empty coding listed across all
+// Transfer-Encoding header fields (RFC 9112 section 6.1), and "identity" otherwise.
 func (r *Response) TransferEncoding() string {
+	last := ""
 	for _, h := range r.Headers {
-		if strings.EqualFold(h.Key, "Transfer-Encoding") {
-			switch h.Value {
-			case "identity", "chunked":
-				return h.Value
+		if !strings.EqualFold(h.Key, "Transfer-Encoding") {
+			continue
+		}
+		for _, tok := range strings.Split(h.Value, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok != "" {
+				last = tok
 			}
 		}
+	}
+	if strings.EqualFold(last, "chunked") {
+		return "chunked"
 	}
 	return "identity"
 }
