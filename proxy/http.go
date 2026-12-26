@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/projectdiscovery/fastdialer/fastdialer"
@@ -26,21 +25,36 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 		}()
 		u, err := url.Parse(proxyAddr)
 		if err != nil {
-			return nil, err
+			return nil, RedactParseError(err, proxyAddr)
 		}
-		if strings.Contains(proxyAddr, "@") {
-			split := strings.Split(proxyAddr, "@")
-			auth = base64.StdEncoding.EncodeToString([]byte(split[0]))
-			proxyAddr = split[1]
+		if u.User != nil {
+			// Basic auth carries "user:password", not the scheme in front
+			// of them.
+			password, _ := u.User.Password()
+			auth = base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + password))
 		}
+		// keep the credentials out of the error messages; a local, so the
+		// returned DialFunc can be called again and concurrently
+		proxyHost := u.Host
 		if fd != nil {
-			netConn, err = fd.Dial(context.TODO(), "tcp", u.Host)
+			ctx := context.TODO()
+			if timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(context.Background(), timeout)
+				defer cancel()
+			}
+			netConn, err = fd.Dial(ctx, "tcp", u.Host)
 		} else {
 			netConn, err = net.DialTimeout("tcp", u.Host, timeout)
 		}
 
 		if err != nil {
 			return nil, err
+		}
+		if timeout > 0 {
+			if err = netConn.SetDeadline(time.Now().Add(timeout)); err != nil {
+				return nil, err
+			}
 		}
 		conn := client.NewClient(netConn)
 
@@ -60,8 +74,13 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 			return nil, err
 		}
 		if resp.Status.Code != 200 {
-			err = fmt.Errorf("could not connect to proxy: %s status code: %d", proxyAddr, resp.Status.Code)
+			err = fmt.Errorf("could not connect to proxy: %s status code: %d", proxyHost, resp.Status.Code)
 			return nil, err
+		}
+		if timeout > 0 {
+			if err = netConn.SetDeadline(time.Time{}); err != nil {
+				return nil, err
+			}
 		}
 
 		return netConn, nil
