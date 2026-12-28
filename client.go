@@ -206,9 +206,14 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 			}
 			loc = fmt.Sprintf("%s://%s%s", protocol, authority, loc)
 		case loc != "":
-			// relative reference: resolve it against the request URL
+			// relative reference: resolve it against the request URL, which has
+			// the path of uripath when one was sent
 			if ref, err := nurl.Parse(loc); err == nil && !ref.IsAbs() {
-				loc = u.ResolveReference(ref).String()
+				base := u.URL
+				if sent, err := nurl.ParseRequestURI(uripath); err == nil && strings.HasPrefix(uripath, "/") {
+					base = base.ResolveReference(sent)
+				}
+				loc = base.ResolveReference(ref).String()
 			}
 		}
 
@@ -242,7 +247,9 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 			nextHeaders = withoutCredentials(redirectstatus.initialHeaders)
 		}
 
-		return c.do(method, loc, uripath, nextHeaders, body, redirectstatus, next)
+		// uripath replaces the path of the first request only: the next one
+		// goes to the location of the redirect
+		return c.do(method, loc, "", nextHeaders, body, redirectstatus, next)
 	}
 
 	return r, err
