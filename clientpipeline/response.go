@@ -412,9 +412,8 @@ func (resp *Response) ReadHeader(r *bufio.Reader) (string, string, bool, error) 
 func (resp *Response) ReadBody(r *bufio.Reader) io.Reader {
 	l := resp.ContentLength()
 	if l > 0 {
-		resp.body = make([]byte, l)
-		io.ReadFull(r, resp.body) //nolint
-
+		// No preallocation: Content-Length is the server's claim.
+		resp.body, _ = io.ReadAll(io.LimitReader(r, l))
 		return bytes.NewReader(resp.body)
 	}
 
