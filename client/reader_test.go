@@ -37,7 +37,7 @@ func TestStatusCode(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			r := reader{bufio.NewReader(strings.NewReader(test.statusLine))}
+			r := reader{Reader: bufio.NewReader(strings.NewReader(test.statusLine))}
 			result, err := r.ReadStatusCode()
 			hasError := err != nil
 			require.Equal(t, test.err, hasError, err)
@@ -56,7 +56,7 @@ func TestReadVersion(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			r := reader{bufio.NewReader(strings.NewReader(test.version))}
+			r := reader{Reader: bufio.NewReader(strings.NewReader(test.version))}
 			result, err := r.ReadVersion()
 			hasError := err != nil
 			require.Equal(t, test.err, hasError, err)

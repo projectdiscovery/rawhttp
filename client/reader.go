@@ -3,13 +3,45 @@ package client
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 )
 
+// DefaultMaxResponseHeaderBytes bounds a response's header section when the
+// caller sets no limit of its own. It matches the limit net/http applies.
+const DefaultMaxResponseHeaderBytes = 1 << 20
+
+// errHeaderBound reports a header section that ran past the limit; the caller
+// that knows the limit turns it into the message the user sees.
+var errHeaderBound = errors.New("response header section past its bound")
+
 type reader struct {
 	*bufio.Reader
+	// maxHeaderBytes bounds a header section read from this connection; zero
+	// leaves it unbounded.
+	maxHeaderBytes int
+}
+
+// readLineBounded returns a []byte terminated by \n, refusing a line longer
+// than limit so a server cannot allocate one of any size.
+func (r *reader) readLineBounded(limit int) ([]byte, error) {
+	if limit <= 0 {
+		return r.ReadBytes('\n')
+	}
+	var line []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > limit {
+			return nil, errHeaderBound
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, err
+	}
 }
 
 // ReadVersion reads a HTTP version string from the wire.
@@ -107,8 +139,8 @@ func (r *reader) ReadStatusLine() (Version, int, string, error) {
 	if err != nil {
 		return Version{}, 0, "", err
 	}
-	msg, _, err := r.ReadLine()
-	return version, code, string(msg), err
+	msg, err := r.readLineBounded(r.maxHeaderBytes)
+	return version, code, string(bytes.TrimRight(msg, "\r\n")), err
 }
 
 // ReadHeader reads a http header.
