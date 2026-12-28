@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/projectdiscovery/fastdialer/fastdialer"
@@ -28,10 +27,10 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 		if err != nil {
 			return nil, err
 		}
-		if strings.Contains(proxyAddr, "@") {
-			split := strings.Split(proxyAddr, "@")
-			auth = base64.StdEncoding.EncodeToString([]byte(split[0]))
-			proxyAddr = split[1]
+		if u.User != nil {
+			username := u.User.Username()
+			password, _ := u.User.Password()
+			auth = base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
 		}
 		if fd != nil {
 			netConn, err = fd.Dial(context.TODO(), "tcp", u.Host)
@@ -60,7 +59,7 @@ func httpDialer(proxyAddr string, timeout time.Duration, fd *fastdialer.Dialer) 
 			return nil, err
 		}
 		if resp.Status.Code != 200 {
-			err = fmt.Errorf("could not connect to proxy: %s status code: %d", proxyAddr, resp.Status.Code)
+			err = fmt.Errorf("could not connect to proxy: %s status code: %d", u.Host, resp.Status.Code)
 			return nil, err
 		}
 
