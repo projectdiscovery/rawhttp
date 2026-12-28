@@ -5,10 +5,10 @@ go 1.26.0
 require (
 	github.com/julienschmidt/httprouter v1.3.0
 	github.com/projectdiscovery/fastdialer v0.6.8
-	github.com/projectdiscovery/gologger v1.1.80
-	github.com/projectdiscovery/retryablehttp-go v1.3.40
+	github.com/projectdiscovery/gologger v1.1.81
+	github.com/projectdiscovery/retryablehttp-go v1.3.41
 	github.com/projectdiscovery/stringsutil v0.0.2
-	github.com/projectdiscovery/utils v0.12.1
+	github.com/projectdiscovery/utils v0.12.2
 	github.com/remeh/sizedwaitgroup v1.0.0
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/net v0.60.0
@@ -22,7 +22,7 @@ require (
 	github.com/dimchansky/utfbom v1.1.1 // indirect
 	github.com/djherbis/times v1.6.0 // indirect
 	github.com/docker/go-units v0.5.0 // indirect
-	github.com/gaissmai/bart v0.30.0 // indirect
+	github.com/gaissmai/bart v0.31.2 // indirect
 	github.com/golang/snappy v0.0.4 // indirect
 	github.com/gorilla/css v1.0.1 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
@@ -36,9 +36,9 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/projectdiscovery/blackrock v0.0.4 // indirect
 	github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c // indirect
-	github.com/projectdiscovery/hmap v0.0.109 // indirect
-	github.com/projectdiscovery/networkpolicy v0.1.62 // indirect
-	github.com/projectdiscovery/retryabledns v1.1.0 // indirect
+	github.com/projectdiscovery/hmap v0.0.110 // indirect
+	github.com/projectdiscovery/networkpolicy v0.1.64 // indirect
+	github.com/projectdiscovery/retryabledns v1.1.1 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/saintfish/chardet v0.0.0-20230101081208-5e3ef4b5456d // indirect
 	github.com/syndtr/goleveldb v1.0.0 // indirect
