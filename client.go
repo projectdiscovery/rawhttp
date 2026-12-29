@@ -247,6 +247,10 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 		} else if crossHost {
 			nextHeaders = withoutCredentials(redirectstatus.initialHeaders)
 		}
+		if options.AutomaticHostHeader && len(options.CustomRawBytes) == 0 && len(redirectstatus.initialCustomHeaders) == 0 && hostChanged(loc, redirectstatus.initialHost) {
+			// the next hop gets its own automatic Host
+			nextHeaders = withoutHost(nextHeaders)
+		}
 
 		return c.do(method, loc, uripath, nextHeaders, body, redirectstatus, next)
 	}
@@ -487,6 +491,24 @@ func withoutCredentials(headers map[string][]string) map[string][]string {
 	out := make(map[string][]string, len(headers))
 	for name, values := range headers {
 		if !isSensitiveRedirectHeader(name) {
+			out[name] = values
+		}
+	}
+	return out
+}
+
+// hostChanged reports whether loc points to another host than initialHost.
+func hostChanged(loc, initialHost string) bool {
+	next, err := parseURL(loc)
+	return err == nil && canonicalHost(next.Hostname()) != canonicalHost(initialHost)
+}
+
+// withoutHost returns a copy of headers without a Host header in any letter
+// case; the caller's map is never changed.
+func withoutHost(headers map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(headers))
+	for name, values := range headers {
+		if !strings.EqualFold(strings.TrimSpace(name), "Host") {
 			out[name] = values
 		}
 	}

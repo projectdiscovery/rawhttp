@@ -59,6 +59,35 @@ func TestClientDoRawAddsHostWhenTheCallerSetsNone(t *testing.T) {
 	}
 }
 
+func TestClientRedirectCallerHost(t *testing.T) {
+	for _, name := range []string{"Host", "host"} {
+		t.Run(name, func(t *testing.T) {
+			options := &Options{FollowRedirects: true, MaxRedirects: 5, AutomaticHostHeader: true}
+			headers := map[string][]string{name: {"caller.example"}}
+
+			hops := runScriptedRedirect(t, "http://first.example/start", options, headers,
+				scriptedRedirectResponse(302, "http://second.example/landing"),
+				scriptedRedirectResponse(200, ""))
+			for i, want := range []string{"caller.example", "second.example"} {
+				hosts := hostValues(hops[i])
+				if len(hosts) != 1 || hosts[0] != want {
+					t.Fatalf("cross host hop %d Host fields = %q, want [%s]", i, hosts, want)
+				}
+			}
+
+			hops = runScriptedRedirect(t, "http://first.example/start", options, headers,
+				scriptedRedirectResponse(302, "http://first.example/landing"),
+				scriptedRedirectResponse(200, ""))
+			for i := range hops {
+				hosts := hostValues(hops[i])
+				if len(hosts) != 1 || hosts[0] != "caller.example" {
+					t.Fatalf("same host hop %d Host fields = %q, want [caller.example]", i, hosts)
+				}
+			}
+		})
+	}
+}
+
 func TestClientRedirectUpdatesAutomaticHost(t *testing.T) {
 	options := &Options{FollowRedirects: true, MaxRedirects: 5, AutomaticHostHeader: true}
 	hops := runScriptedRedirect(t, "http://first.example/start", options, nil,
