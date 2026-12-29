@@ -35,6 +35,7 @@ func TestDialWithProxyHidesCredentialsInErrors(t *testing.T) {
 		{name: "schemeless numeric password slash", proxyURL: proxyURLWithAuth("", connProxyTestUser+":123/abc", "127.0.0.1:8080")},
 		{name: "unsupported scheme numeric password", proxyURL: proxyURLWithAuth("ftp://", connProxyTestUser+":123/abc", "127.0.0.1:8080")},
 		{name: "unsupported scheme dotted user port-like password", proxyURL: proxyURLWithAuth("ftp://", "john.doe:1/x", "127.0.0.1:8080")},
+		{name: "schemeless scheme-like password", proxyURL: proxyURLWithAuth("", connProxyTestUser+":pa://ss", "127.0.0.1:8080")},
 		{name: "cut at fragment", proxyURL: proxyURLWithAuth("http://", connProxyTestUser+":pw#x", "127.0.0.1:8080")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

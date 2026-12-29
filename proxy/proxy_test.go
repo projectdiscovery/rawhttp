@@ -31,6 +31,7 @@ func TestRedactProxyURL(t *testing.T) {
 		proxyURLWith("http://", proxyTestUser+":p"+at+"ss", "host:8080") + "/p" + at: "http://",
 		proxyURLWith("ftp://", proxyTestUser+":123/abc", "host:8080"):                "ftp://host:8080",
 		proxyURLWith("ftp://", "john.doe:1/x", "host:8080"):                          "ftp://host:8080",
+		proxyURLWith("", proxyTestUser+":pa://ss", "host:8080"):                      "host:8080",
 		proxyURLWith("", "john.doe:pa/ss", "host:8080"):                              "host:8080",
 		proxyURLWith("", "john.doe:pa?ss", "host:8080"):                              "host:8080",
 		proxyURLWith("http://", proxyTestUser+":"+proxyTestPass+"/x", "host:8080"):   "http://host:8080",

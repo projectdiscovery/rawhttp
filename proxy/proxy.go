@@ -19,7 +19,7 @@ func RedactProxyURL(raw string) string {
 		return raw
 	}
 	prefix := ""
-	if i := strings.Index(raw[:at], "://"); i >= 0 {
+	if i := strings.Index(raw[:at], "://"); i >= 0 && !strings.ContainsAny(raw[:i], ":/") {
 		prefix = raw[:i+3]
 	} else if strings.HasPrefix(raw, "//") {
 		prefix = "//"
