@@ -54,11 +54,14 @@ func (d *dialer) dialTimeout(protocol, addr string, timeout time.Duration, optio
 	}
 	d.Unlock()
 	c, err := clientDial(protocol, addr, timeout, options)
+	if err != nil {
+		return nil, err
+	}
 	return &conn{
 		Client: client.NewClient(c),
 		Conn:   c,
 		dialer: d,
-	}, err
+	}, nil
 }
 
 func (d *dialer) DialWithProxy(protocol, addr, proxyURL string, timeout time.Duration, options *Options) (Conn, error) {
@@ -155,11 +158,10 @@ func TlsHandshake(conn net.Conn, addr string, timeout time.Duration) (net.Conn, 
 // tlsHandshake runs a tls client handshake on conn. The server name is sni
 // when it is set, as for a direct connection, and the host of addr otherwise.
 func tlsHandshake(conn net.Conn, addr, sni string, timeout time.Duration) (net.Conn, error) {
-	colonPos := strings.LastIndex(addr, ":")
-	if colonPos == -1 {
-		colonPos = len(addr)
+	hostname := strings.Trim(addr, "[]")
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		hostname = host
 	}
-	hostname := addr[:colonPos]
 	if sni != "" {
 		hostname = sni
 	}
@@ -205,6 +207,9 @@ type conn struct {
 func (c *conn) Release() {
 	c.dialer.Lock()
 	defer c.dialer.Unlock()
+	if c.dialer.conns == nil {
+		c.dialer.conns = make(map[string][]Conn)
+	}
 	addr := c.Conn.RemoteAddr().String()
 	c.dialer.conns[addr] = append(c.dialer.conns[addr], c)
 }
