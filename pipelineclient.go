@@ -145,7 +145,9 @@ func (c *PipelineClient) do(
 	}
 
 	for _, header := range resp.Headers {
-		r.Header.Set(header.Key, header.Value)
+		// Add, not Set: a response may repeat a header, and Set would keep only
+		// the last Set-Cookie, handing the caller a session with one cookie.
+		r.Header.Add(header.Key, header.Value)
 	}
 
 	r.Body = io.NopCloser(resp.Body)
