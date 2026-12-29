@@ -133,9 +133,10 @@ func DumpRequestRaw(method, url, uripath string, headers map[string][]string, bo
 		return nil, err
 	}
 
-	// Handle only if host header is missing
-	_, hasHostHeader := headers["Host"]
-	if !hasHostHeader {
+	// Handle only if host header is missing. The lookup ignores case: a raw
+	// header map is not canonicalized, so a template that sets "host" or "HOST"
+	// would otherwise get a second Host field from the URL.
+	if !hasHeader(headers, "Host") {
 		host := u.Host
 		headers["Host"] = []string{host}
 	}
