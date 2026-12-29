@@ -1,7 +1,6 @@
 package rawhttp
 
 import (
-	"bytes"
 	"compress/gzip"
 	"fmt"
 	"io"
@@ -171,22 +170,25 @@ func DumpRequestRaw(method, url, uripath string, headers map[string][]string, bo
 		}
 	}
 
-	l := req.ContentLength()
-	if req.AutomaticContentLength && l >= 0 {
-		_, _ = fmt.Fprintf(&b, "Content-Length: %d"+client.NewLine, l)
-	}
-
-	b.WriteString(client.NewLine)
-
+	// Read the body before the header section ends: its length is what frames
+	// it, and a body nothing frames is read as the start of the next request on
+	// the connection.
+	var reqBody []byte
 	if req.Body != nil {
-		var buf bytes.Buffer
-		tee := io.TeeReader(req.Body, &buf)
-		body, err := io.ReadAll(tee)
+		reqBody, err = io.ReadAll(req.Body)
 		if err != nil {
 			return nil, err
 		}
-		b.Write(body)
 	}
+
+	// A caller that sets Content-Length or Transfer-Encoding frames the body
+	// itself, so only an otherwise unframed body gets a length here.
+	if len(reqBody) > 0 && !hasHeader(headers, "Content-Length") && !hasHeader(headers, "Transfer-Encoding") {
+		_, _ = fmt.Fprintf(&b, "Content-Length: %d"+client.NewLine, len(reqBody))
+	}
+
+	b.WriteString(client.NewLine)
+	b.Write(reqBody)
 
 	// Line endings were already written as CRLF above; a final
 	// ReplaceAll("\n", "\r\n") used to double every CR and rewrite lone
