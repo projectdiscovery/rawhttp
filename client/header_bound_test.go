@@ -49,18 +49,18 @@ func readWithLimit(t *testing.T, limit int, response func(w io.Writer)) error {
 func TestSpentHeaderBudgetRefusesTheNextLine(t *testing.T) {
 	const limit = 4096
 	err := readWithLimit(t, limit, func(w io.Writer) {
-		fmt.Fprint(w, "HTTP/1.1 200 OK\r\n")
+		_, _ = fmt.Fprint(w, "HTTP/1.1 200 OK\r\n")
 		// The headers alone are exactly the limit, so a reader that charges only
 		// the headers has a budget of zero when it reads what comes next.
 		written := 0
 		for written+1024 <= limit {
-			fmt.Fprint(w, padLine("X-Pad", 1024))
+			_, _ = fmt.Fprint(w, padLine("X-Pad", 1024))
 			written += 1024
 		}
 		if rest := limit - written; rest > 0 {
-			fmt.Fprint(w, padLine("X-Pad", rest))
+			_, _ = fmt.Fprint(w, padLine("X-Pad", rest))
 		}
-		fmt.Fprint(w, strings.Repeat("A", 1<<20))
+		_, _ = fmt.Fprint(w, strings.Repeat("A", 1<<20))
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "response headers exceeded", "a spent budget refuses the next line")
@@ -71,9 +71,9 @@ func TestSpentHeaderBudgetRefusesTheNextLine(t *testing.T) {
 func TestHeaderLineLongerThanTheLimitIsRefused(t *testing.T) {
 	const limit = 4096
 	err := readWithLimit(t, limit, func(w io.Writer) {
-		fmt.Fprint(w, "HTTP/1.1 200 OK\r\n")
-		fmt.Fprint(w, padLine("X-Pad", 8192))
-		fmt.Fprint(w, "Content-Length: 2\r\n\r\nok")
+		_, _ = fmt.Fprint(w, "HTTP/1.1 200 OK\r\n")
+		_, _ = fmt.Fprint(w, padLine("X-Pad", 8192))
+		_, _ = fmt.Fprint(w, "Content-Length: 2\r\n\r\nok")
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "response headers exceeded", "the long line was refused")
@@ -85,11 +85,11 @@ func TestHeaderLineLongerThanTheLimitIsRefused(t *testing.T) {
 func TestStatusLineCountsAgainstTheHeaderBudget(t *testing.T) {
 	const limit = 4096
 	err := readWithLimit(t, limit, func(w io.Writer) {
-		fmt.Fprintf(w, "HTTP/1.1 200 %s\r\n", strings.Repeat("A", 4000))
+		_, _ = fmt.Fprintf(w, "HTTP/1.1 200 %s\r\n", strings.Repeat("A", 4000))
 		for i := 0; i < 20; i++ {
-			fmt.Fprint(w, padLine("X-H", 20))
+			_, _ = fmt.Fprint(w, padLine("X-H", 20))
 		}
-		fmt.Fprint(w, "Content-Length: 2\r\n\r\nok")
+		_, _ = fmt.Fprint(w, "Content-Length: 2\r\n\r\nok")
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "response headers exceeded", "the status line is charged to the same budget")
@@ -100,7 +100,7 @@ func TestStatusLineCountsAgainstTheHeaderBudget(t *testing.T) {
 func TestOverlongReasonPhraseIsReportedAsHeadersExceeded(t *testing.T) {
 	const limit = 1024
 	err := readWithLimit(t, limit, func(w io.Writer) {
-		fmt.Fprintf(w, "HTTP/1.1 200 %s\r\n", strings.Repeat("A", 2000))
+		_, _ = fmt.Fprintf(w, "HTTP/1.1 200 %s\r\n", strings.Repeat("A", 2000))
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "response headers exceeded")
