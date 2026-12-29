@@ -142,11 +142,6 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 		return nil, err
 	}
 
-	if options.AutomaticHostHeader {
-		// add automatic space
-		headers["Host"] = []string{" " + u.Host}
-	}
-
 	protocol, host := dialTarget(url, u.Host)
 	if redirectstatus != nil && redirectstatus.Current == 0 {
 		redirectstatus.initialHost = u.Hostname()
@@ -173,6 +168,10 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 	}
 
 	req := toRequest(method, path, nil, headers, body, options)
+	if options.AutomaticHostHeader && len(options.CustomHeaders) == 0 && len(options.CustomRawBytes) == 0 && !hasHeader(headers, "Host") {
+		// add automatic space
+		req.Headers = append([]client.Header{{Key: "Host", Value: " " + u.Host}}, req.Headers...)
+	}
 	req.AutomaticContentLength = options.AutomaticContentLength
 	req.AutomaticHost = options.AutomaticHostHeader
 
