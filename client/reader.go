@@ -3,20 +3,71 @@ package client
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 )
 
+// DefaultMaxResponseHeaderBytes bounds a response's header section when the
+// caller sets no limit of its own.
+const DefaultMaxResponseHeaderBytes = 1 << 20
+
+// errHeaderBound reports a header section that ran past the limit; the caller
+// that knows the limit turns it into the message the user sees.
+var errHeaderBound = errors.New("response header section past its bound")
+
 type reader struct {
 	*bufio.Reader
+	// maxHeaderBytes bounds a header section read from this connection. A
+	// budget that is already spent refuses the next line instead of reading it
+	// unbounded, so this is never a licence to read one line of any size.
+	maxHeaderBytes int
+	// statusLineBytes is the size of the last status line read. It is charged
+	// to the same budget as the header section that follows it, so one response
+	// cannot hold twice the limit.
+	statusLineBytes int
+	// consumed counts the bytes read one at a time, which is how the status
+	// line is parsed.
+	consumed int
+}
+
+// readByte reads one byte and counts it, so the status line's size is known
+// exactly rather than reconstructed from what was parsed out of it.
+func (r *reader) readByte() (byte, error) {
+	c, err := r.ReadByte()
+	if err == nil {
+		r.consumed++
+	}
+	return c, err
+}
+
+// readLineBounded returns a []byte terminated by \n, refusing a line longer
+// than limit so a server cannot allocate one of any size. A limit that is zero
+// or less is a spent budget, not an unbounded read.
+func (r *reader) readLineBounded(limit int) ([]byte, error) {
+	if limit <= 0 {
+		return nil, errHeaderBound
+	}
+	var line []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > limit {
+			return nil, errHeaderBound
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, err
+	}
 }
 
 // ReadVersion reads a HTTP version string from the wire.
 func (r *reader) ReadVersion() (Version, error) {
 	var major, minor int
 	for pos := 0; pos < len("HTTP/x.x "); pos++ {
-		c, err := r.ReadByte()
+		c, err := r.readByte()
 		if err != nil {
 			return invalidVersion, err
 		}
@@ -85,7 +136,7 @@ func (r *reader) ReadStatusCode() (int, error) {
 	var pattern string
 	// read until: space, \r
 	for p := 0; p < maxStatusCodeLength; p++ {
-		c, err := r.ReadByte()
+		c, err := r.readByte()
 		if err != nil {
 			return 0, err
 		}
@@ -97,8 +148,12 @@ func (r *reader) ReadStatusCode() (int, error) {
 	return strconv.Atoi(pattern)
 }
 
-// ReadStatusLine reads the status line.
+// ReadStatusLine reads the status line. The line is part of the header
+// section, so it is charged to the same budget: the reason phrase is read with
+// what the limit leaves after the version and the status code, and the size of
+// the whole line is left in statusLineBytes.
 func (r *reader) ReadStatusLine() (Version, int, string, error) {
+	start := r.consumed
 	version, err := r.ReadVersion()
 	if err != nil {
 		return Version{}, 0, "", err
@@ -107,8 +162,9 @@ func (r *reader) ReadStatusLine() (Version, int, string, error) {
 	if err != nil {
 		return Version{}, 0, "", err
 	}
-	msg, _, err := r.ReadLine()
-	return version, code, string(msg), err
+	line, err := r.readLineBounded(r.maxHeaderBytes - (r.consumed - start))
+	r.statusLineBytes = r.consumed - start + len(line)
+	return version, code, string(bytes.TrimRight(line, "\r\n")), err
 }
 
 // ReadHeader reads a http header.

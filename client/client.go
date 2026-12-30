@@ -79,8 +79,18 @@ type Client interface {
 
 // NewClient returns a Client implementation which uses rw to communicate.
 func NewClient(rw io.ReadWriter) Client {
+	return NewClientWithMaxResponseHeaderBytes(rw, DefaultMaxResponseHeaderBytes)
+}
+
+// NewClientWithMaxResponseHeaderBytes returns a Client whose response reader
+// refuses a header section longer than limit. A limit of zero or less uses
+// DefaultMaxResponseHeaderBytes.
+func NewClientWithMaxResponseHeaderBytes(rw io.ReadWriter, limit int) Client {
+	if limit <= 0 {
+		limit = DefaultMaxResponseHeaderBytes
+	}
 	return &client{
-		reader: reader{bufio.NewReaderSize(rw, readerBuffer)},
+		reader: reader{Reader: bufio.NewReaderSize(rw, readerBuffer), maxHeaderBytes: limit},
 		writer: writer{Writer: rw},
 	}
 }
@@ -197,6 +207,9 @@ func (c *client) readResponse(forceReadAll bool) (*Response, error) {
 	version, code, msg, err := c.ReadStatusLine()
 	var headers []Header
 	if err != nil {
+		if errors.Is(err, errHeaderBound) {
+			return nil, fmt.Errorf("response headers exceeded %d bytes", c.maxHeaderBytes)
+		}
 		return nil, fmt.Errorf("ReadStatusLine: %v", err)
 	}
 	// Some non-compliant servers (e.g. certain embedded devices) repeat the
@@ -205,12 +218,19 @@ func (c *client) readResponse(forceReadAll bool) (*Response, error) {
 	// Peeking ahead is avoided: a response without headers has no more bytes
 	// after the status line, and Peek would block waiting for them.
 	skippedStatusLines := 0
+	// The status line is part of the header section: what the limit leaves
+	// after it is what the headers may use.
+	headerBytes := c.statusLineBytes
 	for {
-		line, readErr := c.readLine()
+		line, readErr := c.readLineBounded(c.maxHeaderBytes - headerBytes)
 		if readErr != nil {
+			if errors.Is(readErr, errHeaderBound) {
+				return nil, fmt.Errorf("response headers exceeded %d bytes", c.maxHeaderBytes)
+			}
 			err = readErr
 			break
 		}
+		headerBytes += len(line)
 		if len(headers) == 0 && isStatusLine(line) && skippedStatusLines < maxDuplicateStatusLines {
 			skippedStatusLines++
 			continue

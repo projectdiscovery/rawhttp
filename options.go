@@ -39,11 +39,16 @@ type Options struct {
 	ProxyDialTimeout time.Duration
 	SNI              string
 	FastDialer       *fastdialer.Dialer
+	// MaxResponseHeaderBytes bounds the header section of one response, so a
+	// server that sends headers without end cannot decide how much memory the
+	// reader holds. Zero uses client.DefaultMaxResponseHeaderBytes.
+	MaxResponseHeaderBytes int
 }
 
 // DefaultOptions is the default configuration options for the client
 var DefaultOptions = &Options{
 	Timeout:                30 * time.Second,
+	MaxResponseHeaderBytes: client.DefaultMaxResponseHeaderBytes,
 	FollowRedirects:        true,
 	MaxRedirects:           10,
 	AutomaticHostHeader:    true,
