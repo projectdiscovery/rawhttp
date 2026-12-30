@@ -155,25 +155,6 @@ func (c *PipelineClient) do(
 	return &r, err
 }
 
-// requestPath returns the request target for parsed, or uripath when the
-// caller supplies one.
-func requestPath(parsed *urlutil.URL, uripath string) string {
-	if uripath != "" {
-		return uripath
-	}
-
-	path := parsed.Path
-	if path == "" {
-		path = "/"
-	}
-
-	if !parsed.Params.IsEmpty() {
-		path += "?" + parsed.Params.Encode()
-	}
-
-	return path
-}
-
 // setContentLength gives req a Content-Length, because a body the server
 // cannot frame is read as the start of the next request on the connection. A
 // caller that sets Content-Length or Transfer-Encoding frames the body itself,
