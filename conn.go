@@ -58,7 +58,7 @@ func (d *dialer) dialTimeout(protocol, addr string, timeout time.Duration, optio
 		return nil, err
 	}
 	return &conn{
-		Client: client.NewClient(c),
+		Client: client.NewClientWithMaxResponseHeaderBytes(c, options.MaxResponseHeaderBytes),
 		Conn:   c,
 		dialer: d,
 	}, nil
@@ -90,7 +90,7 @@ func (d *dialer) DialWithProxy(protocol, addr, proxyURL string, timeout time.Dur
 		c = tlsConn
 	}
 	return &conn{
-		Client: client.NewClient(c),
+		Client: client.NewClientWithMaxResponseHeaderBytes(c, options.MaxResponseHeaderBytes),
 		Conn:   c,
 		dialer: d,
 	}, err
