@@ -3,9 +3,31 @@ package proxy
 import (
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
+
+// TestSocks5DialerHidesCredentialsOnParseError checks that a malformed proxy URL
+// does not print its credentials in the parse error.
+func TestSocks5DialerHidesCredentialsOnParseError(t *testing.T) {
+	for _, proxyURL := range []string{
+		proxyURLWith("http://", proxyTestUser+":p@ss", "127.0.0.1:notaport"),
+		proxyURLWith("http://", proxyTestUser+":pa%ss", "127.0.0.1:8080"),
+		proxyURLWith("", "1"+proxyTestUser+":secret", "127.0.0.1:8080"),
+		proxyURLWith("http://", proxyTestUser+":pw#x", "127.0.0.1:8080"),
+	} {
+		_, err := Socks5Dialer(proxyURL, time.Second)("example.com:80")
+		if err == nil {
+			t.Fatalf("%s: expected a parse error", proxyURL)
+		}
+		for _, secret := range []string{"user", "p@ss", "pa%ss", "%ss", "secret", "pw"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("%s: error leaks proxy credentials: %v", proxyURL, err)
+			}
+		}
+	}
+}
 
 // TestSocks5DialerTimesOut checks that a socks5 proxy that accepts the
 // connection and never answers does not hold the dial past the timeout.
