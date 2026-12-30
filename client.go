@@ -154,17 +154,10 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 		redirectstatus.initialCustomHeaders = options.CustomHeaders
 	}
 
-	// standard path
-	path := u.Path
-	if path == "" {
-		path = "/"
-	}
-	if !u.Params.IsEmpty() {
-		path += "?" + u.Params.Encode()
-	}
-	// override if custom one is specified
-	if uripath != "" {
-		path = uripath
+	path := requestPath(u, uripath)
+	if redirectstatus.Current > 0 && uripath == "" {
+		// a server chose this path
+		path = escapeTarget(path)
 	}
 
 	conn, err := c.getConn(protocol, host, options)

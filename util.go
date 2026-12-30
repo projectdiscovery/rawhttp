@@ -120,6 +120,65 @@ func firstErr(err1, err2 error) error {
 	return nil
 }
 
+// requestPath returns the request target for parsed, or uripath when the
+// caller supplies one.
+func requestPath(parsed *urlutil.URL, uripath string) string {
+	if uripath != "" {
+		return uripath
+	}
+
+	path := writtenPath(parsed)
+	if path == "" {
+		path = "/"
+	}
+
+	if !parsed.Params.IsEmpty() {
+		path += "?" + parsed.Params.Encode()
+	}
+
+	return path
+}
+
+// writtenPath returns the path of parsed as the URL spells it. parsed.Path is
+// decoded: in a request line, its %2F would be a separator and its %0D%0A a
+// line break.
+func writtenPath(parsed *urlutil.URL) string {
+	if parsed.Host == "" {
+		return parsed.Path
+	}
+
+	// Original has no query and no fragment, so the path is what follows the
+	// authority. The scheme can have capital letters there.
+	rest := parsed.Original
+	if parsed.Scheme != "" {
+		_, rest, _ = strings.Cut(rest, ":")
+	}
+	rest = strings.TrimPrefix(rest, "//")
+
+	_, path, found := strings.Cut(rest, "/")
+	if !found {
+		return ""
+	}
+
+	return "/" + path
+}
+
+// escapeTarget encodes the bytes of target that cannot stand in a request
+// line: controls, spaces and everything outside ASCII.
+func escapeTarget(target string) string {
+	var b strings.Builder
+
+	for i := range len(target) {
+		if c := target[i]; c <= ' ' || c >= 0x7f {
+			_, _ = fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			_ = b.WriteByte(c)
+		}
+	}
+
+	return b.String()
+}
+
 // DumpRequestRaw to string
 func DumpRequestRaw(method, url, uripath string, headers map[string][]string, body io.Reader, options *Options) ([]byte, error) {
 	if len(options.CustomRawBytes) > 0 {
@@ -140,20 +199,7 @@ func DumpRequestRaw(method, url, uripath string, headers map[string][]string, bo
 		headers["Host"] = []string{host}
 	}
 
-	// standard path
-	path := u.Path
-	if path == "" {
-		path = "/"
-	}
-	if !u.Params.IsEmpty() {
-		path += "?" + u.Params.Encode()
-	}
-	// override if custom one is specified
-	if uripath != "" {
-		path = uripath
-	}
-
-	req := toRequest(method, path, nil, headers, body, options)
+	req := toRequest(method, requestPath(u, uripath), nil, headers, body, options)
 	b := strings.Builder{}
 
 	q := strings.Join(req.Query, "&")
