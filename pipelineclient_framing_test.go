@@ -39,6 +39,7 @@ func serveRaw(t *testing.T, handle func(conn net.Conn, connID int, path string) 
 						return
 					}
 					if !handle(conn, id, req.URL.Path) {
+						closeAfterReply(conn)
 						return
 					}
 				}
@@ -46,6 +47,15 @@ func serveRaw(t *testing.T, handle func(conn net.Conn, connID int, path string) 
 		}
 	}()
 	return ln.Addr().String()
+}
+
+// closeAfterReply ends the response, then reads until the client closes its side
+// too. Closing with a request left unread resets the connection, and the client
+// then reads an error where the response should end.
+func closeAfterReply(conn net.Conn) {
+	_ = conn.(*net.TCPConn).CloseWrite()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.Copy(io.Discard, conn)
 }
 
 func pipelineGet(client *PipelineClient, url string) string {
