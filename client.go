@@ -165,6 +165,12 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 		return nil, err
 	}
 
+	follow := (redirectstatus.FollowRedirects || options.FollowHostRedirects) && redirectstatus.Current < redirectstatus.MaxRedirects
+	var resend func() (io.Reader, error)
+	if follow && body != nil {
+		body, resend = resendable(body)
+	}
+
 	req := toRequest(method, path, nil, headers, body, options)
 	req.AutomaticContentLength = options.AutomaticContentLength
 	req.AutomaticHost = options.AutomaticHostHeader
@@ -190,8 +196,7 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 		return nil, err
 	}
 
-	follow := redirectstatus.FollowRedirects || options.FollowHostRedirects
-	if resp.Status.IsRedirect() && follow && redirectstatus.Current < redirectstatus.MaxRedirects {
+	if resp.Status.IsRedirect() && follow {
 		locationHeader := headerValue(r.Header, "Location")
 
 		loc := locationHeader
@@ -230,6 +235,11 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 		_, err := io.Copy(io.Discard, r.Body)
 		if err := firstErr(err, r.Body.Close()); err != nil {
 			return nil, err
+		}
+		if body != nil && keepsMethod(method, resp.Status.Code) {
+			if body, err = resend(); err != nil {
+				return nil, err
+			}
 		}
 		redirectstatus.Current++
 
@@ -389,11 +399,7 @@ func redirectRawBytes(raw []byte, location string, code int) ([]byte, bool) {
 // rawRequestTarget returns the method and the origin-form request-target of
 // the first request line of raw. It reports false for any other form, for a
 // line that is not "method SP target SP ...", and for a method that must not
-// be resent after a redirect with the given status code. GET and HEAD follow
-// on every code. PUT, DELETE and PATCH keep their method and body on 301 and
-// 302, as do every method on 307 and 308. POST on 301 and 302 may need to
-// become GET, and 303 changes any method to GET and drops the body, so those
-// are refused.
+// be resent after a redirect with the given status code.
 func rawRequestTarget(raw []byte, code int) ([]byte, []byte, bool) {
 	line, _, _ := bytes.Cut(raw, []byte("\n"))
 
@@ -407,17 +413,48 @@ func rawRequestTarget(raw []byte, code int) ([]byte, []byte, bool) {
 		return nil, nil, false
 	}
 
-	m := string(method)
-	if m != http.MethodGet && m != http.MethodHead {
-		keepsMethod := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
-		keepsNonPost := code == http.StatusMovedPermanently || code == http.StatusFound
-		standard := m == http.MethodPut || m == http.MethodDelete || m == http.MethodPatch
-		if !keepsMethod && (!keepsNonPost || !standard) {
-			return nil, nil, false
-		}
+	if !keepsMethod(string(method), code) {
+		return nil, nil, false
 	}
 
 	return method, target, true
+}
+
+// keepsMethod reports whether a request is resent with its method and body
+// after a redirect with the given status code. GET and HEAD follow on every
+// code. PUT, DELETE and PATCH keep their method and body on 301 and 302, as do
+// every method on 307 and 308. POST on 301 and 302 may need to become GET, and
+// 303 changes any method to GET and drops the body.
+func keepsMethod(method string, code int) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return true
+	case http.MethodPut, http.MethodDelete, http.MethodPatch:
+		if code == http.StatusMovedPermanently || code == http.StatusFound {
+			return true
+		}
+	}
+	return code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
+}
+
+// resendable returns the reader to send as the body, and a function that
+// returns the same body again once it was sent.
+func resendable(body io.Reader) (io.Reader, func() (io.Reader, error)) {
+	if b, ok := body.(*bytes.Buffer); ok {
+		// keep the type: the automatic Content-Length depends on it
+		content := bytes.Clone(b.Bytes())
+		return b, func() (io.Reader, error) { return bytes.NewBuffer(content), nil }
+	}
+	if b, ok := body.(io.ReadSeeker); ok {
+		if start, err := b.Seek(0, io.SeekCurrent); err == nil {
+			return b, func() (io.Reader, error) {
+				_, err := b.Seek(start, io.SeekStart)
+				return b, err
+			}
+		}
+	}
+	sent := &bytes.Buffer{}
+	return io.TeeReader(body, sent), func() (io.Reader, error) { return bytes.NewReader(sent.Bytes()), nil }
 }
 
 // resolveRawTarget resolves location against target and returns the result
