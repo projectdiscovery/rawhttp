@@ -155,7 +155,7 @@ func (c *Client) do(method, url, uripath string, headers map[string][]string, bo
 	}
 
 	path := requestPath(u, uripath)
-	if redirectstatus.Current > 0 && uripath == "" {
+	if redirectstatus.Current > 0 {
 		// a server chose this path
 		path = escapeTarget(path)
 	}
