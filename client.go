@@ -67,7 +67,7 @@ func (c *Client) Get(url string) (*http.Response, error) {
 func (c *Client) Post(url string, mimetype string, body io.Reader) (*http.Response, error) {
 	headers := make(map[string][]string)
 	headers["Content-Type"] = []string{mimetype}
-	return c.DoRaw("POST", url, "", headers, body)
+	return c.doSized("POST", url, headers, body)
 }
 
 // Do sends a http request and returns a response
@@ -77,7 +77,7 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	url := req.URL.String()
 	body := req.Body
 
-	return c.DoRaw(method, url, "", headers, body)
+	return c.doSized(method, url, headers, body)
 }
 
 // Dor sends a retryablehttp request and returns the response
@@ -87,7 +87,56 @@ func (c *Client) Dor(req *retryablehttp.Request) (*http.Response, error) {
 	url := req.URL.String()
 	body := req.Body
 
+	return c.doSized(method, url, headers, body)
+}
+
+// doSized sends the request with a body whose length is known. Without a length
+// the server takes the request for one without a body. The body is left alone
+// when the caller frames it, turned the automatic length off, or sends raw bytes
+// in place of the request.
+func (c *Client) doSized(method, url string, headers map[string][]string, body io.Reader) (*http.Response, error) {
+	raw := len(c.Options.CustomRawBytes) > 0
+	if c.Options.AutomaticContentLength && !raw && !framesBody(headers, c.Options.CustomHeaders) {
+		sized, err := sizedBody(body)
+		if err != nil {
+			return nil, err
+		}
+		body = sized
+	}
 	return c.DoRaw(method, url, "", headers, body)
+}
+
+// framesBody reports whether the headers that are sent, which are the custom
+// ones if there are any, tell the server where the body ends.
+func framesBody(headers map[string][]string, custom client.Headers) bool {
+	if len(custom) > 0 {
+		headers = fromHeaders(custom)
+	}
+	for key := range headers {
+		// a header without a value is sent as its key, which can hold both
+		name, _, _ := strings.Cut(key, ":")
+		name = strings.TrimSpace(name)
+		if strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "Transfer-Encoding") {
+			return true
+		}
+	}
+	return false
+}
+
+// sizedBody returns body as a reader whose length the client can tell.
+func sizedBody(body io.Reader) (io.Reader, error) {
+	switch body.(type) {
+	case nil, *bytes.Buffer, *strings.Reader:
+		return body, nil
+	}
+	if body == http.NoBody {
+		return body, nil
+	}
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(body); err != nil {
+		return nil, fmt.Errorf("read request body: %w", err)
+	}
+	return &buf, nil
 }
 
 // DoRaw does a raw request with some configuration
